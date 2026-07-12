@@ -1,14 +1,67 @@
 <?php
+session_start();
 require_once '../config/connect.php';
 require_once '../config/auth.php';
 
-// Set JSON header for AJAX requests
+// Disable error display for AJAX requests to prevent HTML in JSON
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     header('Content-Type: application/json');
+    // Suppress PHP errors/warnings for POST requests
+    error_reporting(0);
+    ini_set('display_errors', 0);
 }
 
 // Check if user is logged in and is admin
-checkAuthRedirect();
+if (!isset($_SESSION['logged_in']) || $_SESSION['logged_in'] !== true || $_SESSION['user_role'] !== 'admin') {
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        echo json_encode(['success' => false, 'message' => 'Unauthorized access']);
+        exit();
+    }
+    header('Location: ../index.php');
+    exit();
+}
+
+// Function to ensure branch expenses table exists
+function ensureBranchExpensesTable($conn) {
+    $sql = "CREATE TABLE IF NOT EXISTS branch_expenses (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        expense_id VARCHAR(20) NOT NULL UNIQUE,
+        category VARCHAR(50) NOT NULL,
+        employee_id INT DEFAULT NULL,
+        description TEXT NOT NULL,
+        amount DECIMAL(10,2) NOT NULL,
+        expense_date DATE NOT NULL,
+        branch_id VARCHAR(50) NOT NULL,
+        receipt_path VARCHAR(255) DEFAULT NULL,
+        remarks TEXT DEFAULT NULL,
+        status ENUM('pending', 'approved', 'rejected') DEFAULT 'pending',
+        created_by INT NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        verified_by INT DEFAULT NULL,
+        verified_at TIMESTAMP NULL,
+        verification_notes TEXT DEFAULT NULL,
+        INDEX idx_category (category),
+        INDEX idx_date (expense_date),
+        INDEX idx_branch (branch_id),
+        INDEX idx_status (status),
+        INDEX idx_employee (employee_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
+
+    if ($conn->query($sql) !== true) {
+        return false;
+    }
+
+    // Backward-compatible schema updates
+    $conn->query("ALTER TABLE branch_expenses ADD COLUMN IF NOT EXISTS employee_id INT DEFAULT NULL AFTER category");
+    $conn->query("ALTER TABLE branch_expenses ADD COLUMN IF NOT EXISTS branch_id VARCHAR(50) NOT NULL DEFAULT ''");
+    $conn->query("ALTER TABLE branch_expenses ADD INDEX IF NOT EXISTS idx_employee (employee_id)");
+    $conn->query("ALTER TABLE branch_expenses ADD INDEX IF NOT EXISTS idx_branch (branch_id)");
+    return true;
+}
+
+// Ensure branch expenses table exists
+ensureBranchExpensesTable($conn);
 
 // Pagination variables
 $itemsPerPage = isset($_GET['per_page']) ? (int)$_GET['per_page'] : 10;
@@ -19,23 +72,31 @@ $offset = ($currentPage - 1) * $itemsPerPage;
 
 // Handle form submissions for add, edit, delete operations
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    if (isset($_POST['action'])) {
-        switch ($_POST['action']) {
-            case 'add':
-                addBranch();
-                break;
-            case 'edit':
-                editBranch();
-                break;
-            case 'delete':
-                deleteBranch();
-                break;
-            default:
-                echo json_encode(['success' => false, 'message' => 'Invalid action']);
-                exit;
+    try {
+        if (isset($_POST['action'])) {
+            switch ($_POST['action']) {
+                case 'add':
+                    addBranch();
+                    break;
+                case 'edit':
+                    editBranch();
+                    break;
+                case 'delete':
+                    deleteBranch();
+                    break;
+                case 'toggle_cash_advance':
+                    toggleCashAdvance();
+                    break;
+                default:
+                    echo json_encode(['success' => false, 'message' => 'Invalid action']);
+                    exit;
+            }
+        } else {
+            echo json_encode(['success' => false, 'message' => 'No action specified']);
+            exit;
         }
-    } else {
-        echo json_encode(['success' => false, 'message' => 'No action specified']);
+    } catch (Exception $e) {
+        echo json_encode(['success' => false, 'message' => 'Server error: ' . $e->getMessage()]);
         exit;
     }
 }
@@ -106,15 +167,65 @@ function getBranchStats() {
     return $stats;
 }
 
+function ensureBranchGeofenceColumns() {
+    global $conn;
+    
+    // Check if columns exist first
+    $checkLat = mysqli_query($conn, "SHOW COLUMNS FROM branches LIKE 'branch_latitude'");
+    $checkLng = mysqli_query($conn, "SHOW COLUMNS FROM branches LIKE 'branch_longitude'");
+    
+    if (mysqli_num_rows($checkLat) == 0) {
+        $sql = "ALTER TABLE branches ADD COLUMN branch_latitude DECIMAL(10,8) DEFAULT NULL";
+        if (!mysqli_query($conn, $sql)) {
+            return false;
+        }
+    }
+    
+    if (mysqli_num_rows($checkLng) == 0) {
+        $sql = "ALTER TABLE branches ADD COLUMN branch_longitude DECIMAL(11,8) DEFAULT NULL";
+        if (!mysqli_query($conn, $sql)) {
+            return false;
+        }
+    }
+    
+    return true;
+}
+
+function ensureCashAdvanceColumn() {
+    global $conn;
+    
+    // Check if cash_advance_allowed column exists
+    $checkColumn = mysqli_query($conn, "SHOW COLUMNS FROM branches LIKE 'cash_advance_allowed'");
+    
+    if (mysqli_num_rows($checkColumn) == 0) {
+        $sql = "ALTER TABLE branches ADD COLUMN cash_advance_allowed TINYINT(1) DEFAULT 1 COMMENT '1=allow cash advance, 0=disable cash advance'";
+        if (!mysqli_query($conn, $sql)) {
+            return false;
+        }
+    }
+    
+    return true;
+}
+
 // Add new branch
 function addBranch() {
     global $conn;
     
     // Check if required fields are present
-    $required_fields = ['branch_name', 'address', 'region', 'province', 'city', 'barangay', 'contact', 'email', 'manager'];
+    $required_fields = ['branch_name', 'address', 'region', 'city', 'barangay', 'contact', 'manager'];
     foreach ($required_fields as $field) {
         if (!isset($_POST[$field]) || empty($_POST[$field])) {
             echo json_encode(['success' => false, 'message' => "Missing required field: $field"]);
+            exit;
+        }
+    }
+    // Province is optional for NCR (National Capital Region) - it has no provinces
+    $province_code = isset($_POST['province']) ? mysqli_real_escape_string($conn, trim($_POST['province'])) : '';
+    if (empty($province_code) && !empty($_POST['region'])) {
+        $region_code_check = trim($_POST['region']);
+        // If not NCR (region code doesn't start with '13'), province is required
+        if (strpos($region_code_check, '13') !== 0) {
+            echo json_encode(['success' => false, 'message' => "Missing required field: province"]);
             exit;
         }
     }
@@ -124,22 +235,24 @@ function addBranch() {
     $street_address = mysqli_real_escape_string($conn, trim($_POST['address']));
     $region_code = mysqli_real_escape_string($conn, trim($_POST['region']));
     $region_name = mysqli_real_escape_string($conn, trim($_POST['region_name'] ?? ''));
-    $province_code = mysqli_real_escape_string($conn, trim($_POST['province']));
-    $province_name = mysqli_real_escape_string($conn, trim($_POST['province_name'] ?? ''));
+    // For NCR, province can be N/A
+    if (empty($province_code)) {
+        $province_code = 'N/A';
+        $province_name = 'N/A';
+    } else {
+        $province_code = mysqli_real_escape_string($conn, trim($_POST['province']));
+        $province_name = mysqli_real_escape_string($conn, trim($_POST['province_name'] ?? ''));
+    }
     $city_code = mysqli_real_escape_string($conn, trim($_POST['city']));
     $city_name = mysqli_real_escape_string($conn, trim($_POST['city_name'] ?? ''));
     $barangay_code = mysqli_real_escape_string($conn, trim($_POST['barangay']));
     $barangay_name = mysqli_real_escape_string($conn, trim($_POST['barangay_name'] ?? ''));
+    $branch_latitude = isset($_POST['location_latitude']) && $_POST['location_latitude'] !== '' ? (float) $_POST['location_latitude'] : null;
+    $branch_longitude = isset($_POST['location_longitude']) && $_POST['location_longitude'] !== '' ? (float) $_POST['location_longitude'] : null;
     $contact_number = mysqli_real_escape_string($conn, trim($_POST['contact']));
-    $email = mysqli_real_escape_string($conn, trim($_POST['email']));
+    $email = mysqli_real_escape_string($conn, trim($_POST['email'] ?? ''));
     $manager_name = mysqli_real_escape_string($conn, trim($_POST['manager']));
     $status = mysqli_real_escape_string($conn, trim($_POST['status'] ?? 'pending'));
-    
-    // Validate email
-    if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
-        echo json_encode(['success' => false, 'message' => 'Invalid email format']);
-        exit;
-    }
     
     // Validate contact number (allow various formats)
     $contact_clean = preg_replace('/[^0-9]/', '', $contact_number);
@@ -147,9 +260,19 @@ function addBranch() {
         echo json_encode(['success' => false, 'message' => 'Invalid contact number format']);
         exit;
     }
+
+    if (!ensureBranchGeofenceColumns()) {
+        echo json_encode(['success' => false, 'message' => 'Unable to prepare branch location columns.']);
+        exit;
+    }
+
+    if ($branch_latitude === null || $branch_longitude === null) {
+        echo json_encode(['success' => false, 'message' => 'Branch location is required. Use current location or enter an address that can be found on the map.']);
+        exit;
+    }
     
-    $sql = "INSERT INTO branches (branch_code, branch_name, street_address, region_code, region_name, province_code, province_name, city_code, city_name, barangay_code, barangay_name, contact_number, email, manager_name, status) 
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+    $sql = "INSERT INTO branches (branch_code, branch_name, street_address, region_code, region_name, province_code, province_name, city_code, city_name, barangay_code, barangay_name, branch_latitude, branch_longitude, contact_number, email, manager_name, status) 
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
     
     $stmt = mysqli_prepare($conn, $sql);
     if (!$stmt) {
@@ -157,7 +280,7 @@ function addBranch() {
         exit;
     }
     
-    mysqli_stmt_bind_param($stmt, "sssssssssssssss", $branch_code, $branch_name, $street_address, $region_code, $region_name, $province_code, $province_name, $city_code, $city_name, $barangay_code, $barangay_name, $contact_number, $email, $manager_name, $status);
+    mysqli_stmt_bind_param($stmt, "sssssssssssddssss", $branch_code, $branch_name, $street_address, $region_code, $region_name, $province_code, $province_name, $city_code, $city_name, $barangay_code, $barangay_name, $branch_latitude, $branch_longitude, $contact_number, $email, $manager_name, $status);
     
     if (mysqli_stmt_execute($stmt)) {
         echo json_encode(['success' => true, 'message' => 'Branch added successfully']);
@@ -171,50 +294,71 @@ function addBranch() {
 // Edit existing branch
 function editBranch() {
     global $conn;
-    
+
     // Check if required fields are present
     if (!isset($_POST['original_code']) || empty($_POST['original_code'])) {
         echo json_encode(['success' => false, 'message' => 'Branch code is required']);
         exit;
     }
-    
+
     $original_code = mysqli_real_escape_string($conn, trim($_POST['original_code']));
     $branch_name = mysqli_real_escape_string($conn, trim($_POST['branch_name'] ?? ''));
     $street_address = mysqli_real_escape_string($conn, trim($_POST['address'] ?? ''));
+    $region_code = mysqli_real_escape_string($conn, trim($_POST['region'] ?? ''));
+    $region_name = mysqli_real_escape_string($conn, trim($_POST['region_name'] ?? ''));
+    $province_code = mysqli_real_escape_string($conn, trim($_POST['province'] ?? ''));
+    $province_name = mysqli_real_escape_string($conn, trim($_POST['province_name'] ?? ''));
+    $city_code = mysqli_real_escape_string($conn, trim($_POST['city'] ?? ''));
+    $city_name = mysqli_real_escape_string($conn, trim($_POST['city_name'] ?? ''));
+    $barangay_code = mysqli_real_escape_string($conn, trim($_POST['barangay'] ?? ''));
+    $barangay_name = mysqli_real_escape_string($conn, trim($_POST['barangay_name'] ?? ''));
+    $branch_latitude = isset($_POST['location_latitude']) && $_POST['location_latitude'] !== '' ? (float) $_POST['location_latitude'] : null;
+    $branch_longitude = isset($_POST['location_longitude']) && $_POST['location_longitude'] !== '' ? (float) $_POST['location_longitude'] : null;
     $contact_number = mysqli_real_escape_string($conn, trim($_POST['contact'] ?? ''));
     $email = mysqli_real_escape_string($conn, trim($_POST['email'] ?? ''));
     $manager_name = mysqli_real_escape_string($conn, trim($_POST['manager'] ?? ''));
     $status = mysqli_real_escape_string($conn, trim($_POST['status'] ?? 'pending'));
-    
+
+    // For NCR, set province to N/A if empty (NCR has no provinces)
+    if (empty($province_code) && strpos($region_code, '13') === 0) {
+        $province_code = 'N/A';
+        $province_name = 'N/A';
+    }
+
     // Validate required fields
-    if (empty($branch_name) || empty($street_address) || empty($contact_number) || empty($email) || empty($manager_name)) {
+    if (empty($branch_name) || empty($street_address) || empty($region_code) || empty($city_code) || empty($barangay_code) || empty($contact_number) || empty($manager_name)) {
         echo json_encode(['success' => false, 'message' => 'All fields are required']);
         exit;
     }
     
-    // Validate email
-    if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
-        echo json_encode(['success' => false, 'message' => 'Invalid email format']);
+    // Province is required except for NCR
+    if (empty($province_code) && strpos($region_code, '13') !== 0) {
+        echo json_encode(['success' => false, 'message' => 'Province is required']);
         exit;
     }
-    
+
     // Validate contact number
     $contact_clean = preg_replace('/[^0-9]/', '', $contact_number);
     if (strlen($contact_clean) < 10 || strlen($contact_clean) > 13) {
         echo json_encode(['success' => false, 'message' => 'Invalid contact number format']);
         exit;
     }
-    
-    $sql = "UPDATE branches SET branch_name = ?, street_address = ?, contact_number = ?, email = ?, manager_name = ?, status = ? WHERE branch_code = ?";
-    
+
+    if (!ensureBranchGeofenceColumns()) {
+        echo json_encode(['success' => false, 'message' => 'Unable to prepare branch location columns.']);
+        exit;
+    }
+
+    $sql = "UPDATE branches SET branch_name = ?, street_address = ?, region_code = ?, region_name = ?, province_code = ?, province_name = ?, city_code = ?, city_name = ?, barangay_code = ?, barangay_name = ?, branch_latitude = ?, branch_longitude = ?, contact_number = ?, email = ?, manager_name = ?, status = ? WHERE branch_code = ?";
+
     $stmt = mysqli_prepare($conn, $sql);
     if (!$stmt) {
         echo json_encode(['success' => false, 'message' => 'Database error: ' . mysqli_error($conn)]);
         exit;
     }
-    
-    mysqli_stmt_bind_param($stmt, "sssssss", $branch_name, $street_address, $contact_number, $email, $manager_name, $status, $original_code);
-    
+
+    mysqli_stmt_bind_param($stmt, "ssssssssssddsssss", $branch_name, $street_address, $region_code, $region_name, $province_code, $province_name, $city_code, $city_name, $barangay_code, $barangay_name, $branch_latitude, $branch_longitude, $contact_number, $email, $manager_name, $status, $original_code);
+
     if (mysqli_stmt_execute($stmt)) {
         $affected = mysqli_stmt_affected_rows($stmt);
         if ($affected > 0) {
@@ -246,6 +390,60 @@ function editBranch() {
     exit;
 }
 
+// Toggle cash advance setting for branch
+function toggleCashAdvance() {
+    global $conn;
+    
+    if (!isset($_POST['branch_code']) || empty($_POST['branch_code'])) {
+        echo json_encode(['success' => false, 'message' => 'Branch code is required']);
+        exit;
+    }
+    
+    if (!isset($_POST['allowed'])) {
+        echo json_encode(['success' => false, 'message' => 'Allowed status is required']);
+        exit;
+    }
+    
+    $branch_code = mysqli_real_escape_string($conn, trim($_POST['branch_code']));
+    $allowed = (int) $_POST['allowed'];
+    
+    // Validate allowed value
+    if ($allowed !== 0 && $allowed !== 1) {
+        echo json_encode(['success' => false, 'message' => 'Invalid allowed status']);
+        exit;
+    }
+    
+    // Ensure column exists
+    if (!ensureCashAdvanceColumn()) {
+        echo json_encode(['success' => false, 'message' => 'Unable to update cash advance setting']);
+        exit;
+    }
+    
+    $sql = "UPDATE branches SET cash_advance_allowed = ? WHERE branch_code = ?";
+    $stmt = mysqli_prepare($conn, $sql);
+    
+    if (!$stmt) {
+        echo json_encode(['success' => false, 'message' => 'Database error: ' . mysqli_error($conn)]);
+        exit;
+    }
+    
+    mysqli_stmt_bind_param($stmt, "is", $allowed, $branch_code);
+    
+    if (mysqli_stmt_execute($stmt)) {
+        $affected = mysqli_stmt_affected_rows($stmt);
+        if ($affected > 0) {
+            $statusText = $allowed ? 'enabled' : 'disabled';
+            echo json_encode(['success' => true, 'message' => "Cash advance {$statusText} successfully"]);
+        } else {
+            echo json_encode(['success' => false, 'message' => 'Branch not found']);
+        }
+    } else {
+        echo json_encode(['success' => false, 'message' => 'Error updating cash advance setting: ' . mysqli_error($conn)]);
+    }
+    mysqli_stmt_close($stmt);
+    exit;
+}
+
 // Delete branch
 function deleteBranch() {
     global $conn;
@@ -256,21 +454,89 @@ function deleteBranch() {
     }
     
     $branch_code = mysqli_real_escape_string($conn, trim($_POST['branch_code']));
+
+    $branchRow = null;
+    $branchStmt = mysqli_prepare($conn, "SELECT id FROM branches WHERE branch_code = ? LIMIT 1");
+    if ($branchStmt) {
+        mysqli_stmt_bind_param($branchStmt, 's', $branch_code);
+        mysqli_stmt_execute($branchStmt);
+        $branchResult = mysqli_stmt_get_result($branchStmt);
+        $branchRow = $branchResult ? mysqli_fetch_assoc($branchResult) : null;
+        mysqli_stmt_close($branchStmt);
+    }
+
+    if (!$branchRow) {
+        echo json_encode(['success' => false, 'message' => 'Branch not found']);
+        exit;
+    }
+
+    $branchId = (int) ($branchRow['id'] ?? 0);
     
     // Check if branch has any related records
-    $check_sql = "SELECT COUNT(*) as count FROM products WHERE branch_code = ?";
+    // Note: inventory_items table uses branch_id
+    $check_sql = "SELECT COUNT(*) as count FROM inventory_items WHERE branch_id = ?";
     $check_stmt = mysqli_prepare($conn, $check_sql);
     if ($check_stmt) {
-        mysqli_stmt_bind_param($check_stmt, "s", $branch_code);
+        mysqli_stmt_bind_param($check_stmt, "i", $branchId);
         mysqli_stmt_execute($check_stmt);
         $result = mysqli_stmt_get_result($check_stmt);
-        $count = mysqli_fetch_assoc($result)['count'];
+        $count = (int) (mysqli_fetch_assoc($result)['count'] ?? 0);
         mysqli_stmt_close($check_stmt);
         
         if ($count > 0) {
-            echo json_encode(['success' => false, 'message' => 'Cannot delete branch with existing products. Please reassign or delete products first.']);
+            echo json_encode(['success' => false, 'message' => 'Cannot delete branch with existing inventory items. Please reassign or delete items first.']);
             exit;
         }
+    }
+
+    // Check related records that reference branches.id
+    $dependencies = [
+        'users' => 0,
+        'attendance' => 0,
+        'branch_expenses' => 0,
+    ];
+
+    $userStmt = mysqli_prepare($conn, "SELECT COUNT(*) AS count FROM users WHERE branch_id = ?");
+    if ($userStmt) {
+        mysqli_stmt_bind_param($userStmt, 'i', $branchId);
+        mysqli_stmt_execute($userStmt);
+        $res = mysqli_stmt_get_result($userStmt);
+        $dependencies['users'] = (int) (mysqli_fetch_assoc($res)['count'] ?? 0);
+        mysqli_stmt_close($userStmt);
+    }
+
+    $attendanceStmt = mysqli_prepare($conn, "SELECT COUNT(*) AS count FROM attendance WHERE time_in_branch_id = ? OR time_out_branch_id = ?");
+    if ($attendanceStmt) {
+        mysqli_stmt_bind_param($attendanceStmt, 'ii', $branchId, $branchId);
+        mysqli_stmt_execute($attendanceStmt);
+        $res = mysqli_stmt_get_result($attendanceStmt);
+        $dependencies['attendance'] = (int) (mysqli_fetch_assoc($res)['count'] ?? 0);
+        mysqli_stmt_close($attendanceStmt);
+    }
+
+    // branch_expenses stores branch_id as VARCHAR in this project; compare using numeric id as string
+    $branchExpenseStmt = mysqli_prepare($conn, "SELECT COUNT(*) AS count FROM branch_expenses WHERE branch_id = ?");
+    if ($branchExpenseStmt) {
+        $branchIdString = (string) $branchId;
+        mysqli_stmt_bind_param($branchExpenseStmt, 's', $branchIdString);
+        mysqli_stmt_execute($branchExpenseStmt);
+        $res = mysqli_stmt_get_result($branchExpenseStmt);
+        $dependencies['branch_expenses'] = (int) (mysqli_fetch_assoc($res)['count'] ?? 0);
+        mysqli_stmt_close($branchExpenseStmt);
+    }
+
+    $totalDeps = $dependencies['users'] + $dependencies['attendance'] + $dependencies['branch_expenses'];
+    if ($totalDeps > 0) {
+        $parts = [];
+        if ($dependencies['users'] > 0) $parts[] = $dependencies['users'] . ' employee(s) assigned';
+        if ($dependencies['attendance'] > 0) $parts[] = $dependencies['attendance'] . ' attendance record(s)';
+        if ($dependencies['branch_expenses'] > 0) $parts[] = $dependencies['branch_expenses'] . ' branch expense(s)';
+
+        echo json_encode([
+            'success' => false,
+            'message' => 'Cannot delete branch because it is still being used: ' . implode(', ', $parts) . '. Please reassign/move these records first.'
+        ]);
+        exit;
     }
     
     $sql = "DELETE FROM branches WHERE branch_code = ?";
@@ -312,6 +578,12 @@ function generateBranchCode() {
     }
     
     return 'BR-' . str_pad($next_number, 3, '0', STR_PAD_LEFT);
+}
+
+// Only try to ensure columns if we're not in a POST request
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    ensureBranchGeofenceColumns();
+    ensureCashAdvanceColumn();
 }
 
 // Get data for the page
@@ -403,21 +675,15 @@ $stats = getBranchStats();
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path>
                         </svg>
                     </button>
-                    <h2 class="text-xl lg:text-2xl font-bold text-gray-800 truncate">Branch Management</h2>
+                    <h1 class="text-xl font-bold text-gray-800">Branches</h1>
                 </div>
                 <div class="flex items-center space-x-2 lg:space-x-4 flex-shrink-0">
-                    <button class="p-2 rounded-lg hover:bg-gray-100 relative" title="Notifications">
-                        <svg class="w-6 h-6 text-gray-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"></path>
-                        </svg>
-                        <span class="absolute top-1 right-1 w-2.5 h-2.5 bg-red-500 rounded-full border-2 border-white"></span>
-                    </button>
                     <div class="relative">
                         <button class="flex items-center space-x-2 lg:space-x-3 p-2 rounded-lg hover:bg-gray-100 transition-colors">
                             <div class="w-9 h-9 lg:w-10 lg:h-10 bg-primary rounded-full flex items-center justify-center text-white font-semibold text-sm lg:text-base flex-shrink-0">
-                                AD
+                                <?php echo strtoupper(substr($_SESSION['user_name'] ?? ($_SESSION['user_first_name'] ?? 'U'), 0, 1)); ?>
                             </div>
-                            <span class="text-sm font-medium text-gray-700 hidden lg:block">Admin</span>
+                            <span class="text-sm font-medium text-gray-700 hidden lg:block"><?php echo $_SESSION['user_name'] ?? ($_SESSION['user_first_name'] ?? 'User'); ?></span>
                             <svg class="w-4 h-4 text-gray-500 hidden lg:block" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path>
                             </svg>
@@ -564,13 +830,14 @@ $stats = getBranchStats();
                                     <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Contact</th>
                                     <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Manager</th>
                                     <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Status</th>
+                                    <th class="px-4 py-2.5 text-center text-xs font-medium text-gray-500 uppercase tracking-wider">Cash Advance</th>
                                     <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Actions</th>
                                 </tr>
                             </thead>
                             <tbody id="branchesTableBody" class="divide-y divide-gray-100">
                                 <?php if (empty($branches)): ?>
                                     <tr>
-                                        <td colspan="7" class="px-4 py-8 text-center text-gray-500">
+                                        <td colspan="8" class="px-4 py-8 text-center text-gray-500">
                                             <div class="flex flex-col items-center">
                                                 <svg class="w-12 h-12 text-gray-400 mb-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4"></path>
@@ -621,14 +888,33 @@ $stats = getBranchStats();
                                             <td class="px-4 py-3 whitespace-nowrap">
                                                 <span class="px-2 py-1 text-xs font-medium <?php echo $statusColor['bg']; ?> <?php echo $statusColor['text']; ?> rounded-full"><?php echo ucfirst($branch['status']); ?></span>
                                             </td>
+                                            <td class="px-4 py-3 whitespace-nowrap text-center">
+                                                <button class="cash-advance-toggle relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-primary/30 focus:ring-offset-2"
+                                                        data-branch-code="<?php echo htmlspecialchars($branch['branch_code']); ?>"
+                                                        data-current-status="<?php echo (int)($branch['cash_advance_allowed'] ?? 1); ?>"
+                                                        style="background-color: <?php echo ($branch['cash_advance_allowed'] ?? 1) ? '#10b981' : '#ef4444'; ?>;">
+                                                    <span class="inline-block h-4 w-4 transform rounded-full bg-white transition-transform translate-x-1"
+                                                          style="transform: translateX(<?php echo ($branch['cash_advance_allowed'] ?? 1) ? '1.25rem' : '0.25rem'; ?>);"></span>
+                                                </button>
+                                                <span class="ml-2 text-xs text-gray-500"><?php echo ($branch['cash_advance_allowed'] ?? 1) ? 'Allowed' : 'Blocked'; ?></span>
+                                            </td>
                                             <td class="px-4 py-3 whitespace-nowrap text-sm">
-                                                <button class="text-primary hover:text-primaryHover font-medium mr-3 edit-btn" 
-                                                        data-branch-name="<?php echo htmlspecialchars($branch['branch_name']); ?>" 
-                                                        data-branch-code="<?php echo htmlspecialchars($branch['branch_code']); ?>" 
-                                                        data-address="<?php echo htmlspecialchars($branch['street_address']); ?>" 
-                                                        data-contact="<?php echo htmlspecialchars($branch['contact_number']); ?>" 
-                                                        data-email="<?php echo htmlspecialchars($branch['email']); ?>" 
-                                                        data-manager="<?php echo htmlspecialchars($branch['manager_name']); ?>" 
+                                                <button class="text-primary hover:text-primaryHover font-medium mr-3 edit-btn"
+                                                        data-branch-name="<?php echo htmlspecialchars($branch['branch_name']); ?>"
+                                                        data-branch-code="<?php echo htmlspecialchars($branch['branch_code']); ?>"
+                                                        data-address="<?php echo htmlspecialchars($branch['street_address']); ?>"
+                                                        data-region-code="<?php echo htmlspecialchars($branch['region_code'] ?? ''); ?>"
+                                                        data-region-name="<?php echo htmlspecialchars($branch['region_name'] ?? ''); ?>"
+                                                        data-province-code="<?php echo htmlspecialchars($branch['province_code'] ?? ''); ?>"
+                                                        data-province-name="<?php echo htmlspecialchars($branch['province_name'] ?? ''); ?>"
+                                                        data-city-code="<?php echo htmlspecialchars($branch['city_code'] ?? ''); ?>"
+                                                        data-city-name="<?php echo htmlspecialchars($branch['city_name'] ?? ''); ?>"
+                                                        data-barangay-code="<?php echo htmlspecialchars($branch['barangay_code'] ?? ''); ?>"
+                                                        data-barangay-name="<?php echo htmlspecialchars($branch['barangay_name'] ?? ''); ?>"
+                                                        data-branch-latitude="<?php echo htmlspecialchars($branch['branch_latitude']); ?>"
+                                                        data-branch-longitude="<?php echo htmlspecialchars($branch['branch_longitude']); ?>"
+                                                        data-contact="<?php echo htmlspecialchars($branch['contact_number']); ?>"
+                                                        data-manager="<?php echo htmlspecialchars($branch['manager_name']); ?>"
                                                         data-status="<?php echo htmlspecialchars($branch['status']); ?>">Edit</button>
                                                 <button class="text-red-600 hover:text-red-700 font-medium delete-btn" 
                                                         data-branch-name="<?php echo htmlspecialchars($branch['branch_name']); ?>" 
@@ -741,6 +1027,237 @@ $stats = getBranchStats();
             });
         }
 
+        // Cash advance toggle functionality
+        document.addEventListener('click', function(e) {
+            if (e.target.classList.contains('cash-advance-toggle') || e.target.closest('.cash-advance-toggle')) {
+                const toggle = e.target.classList.contains('cash-advance-toggle') ? e.target : e.target.closest('.cash-advance-toggle');
+                const branchCode = toggle.dataset.branchCode;
+                const currentStatus = parseInt(toggle.dataset.currentStatus);
+                const newStatus = currentStatus === 1 ? 0 : 1;
+                
+                // Show confirmation dialog
+                const actionText = newStatus === 1 ? 'enable' : 'disable';
+                Swal.fire({
+                    title: `${actionText.charAt(0).toUpperCase() + actionText.slice(1)} Cash Advance?`,
+                    text: `Are you sure you want to ${actionText} cash advance for this branch?`,
+                    icon: 'warning',
+                    showCancelButton: true,
+                    confirmButtonColor: newStatus === 1 ? '#10b981' : '#ef4444',
+                    cancelButtonColor: '#6b7280',
+                    confirmButtonText: newStatus === 1 ? 'Enable' : 'Disable',
+                    cancelButtonText: 'Cancel',
+                    customClass: {
+                        popup: 'rounded-2xl',
+                        confirmButton: 'rounded-xl px-6 py-2.5 text-sm font-medium',
+                        cancelButton: 'rounded-xl px-6 py-2.5 text-sm font-medium'
+                    }
+                }).then((result) => {
+                    if (result.isConfirmed) {
+                        // Send AJAX request to update
+                        const formData = new FormData();
+                        formData.append('action', 'toggle_cash_advance');
+                        formData.append('branch_code', branchCode);
+                        formData.append('allowed', newStatus);
+                        
+                        fetch(window.location.href, {
+                            method: 'POST',
+                            body: formData
+                        })
+                        .then(response => response.json())
+                        .then(data => {
+                            if (data.success) {
+                                // Update toggle UI
+                                toggle.dataset.currentStatus = newStatus;
+                                toggle.style.backgroundColor = newStatus === 1 ? '#10b981' : '#ef4444';
+                                const toggleSpan = toggle.querySelector('span');
+                                toggleSpan.style.transform = `translateX(${newStatus === 1 ? '1.25rem' : '0.25rem'})`;
+                                
+                                // Update status text
+                                const statusText = toggle.nextElementSibling;
+                                if (statusText) {
+                                    statusText.textContent = newStatus === 1 ? 'Allowed' : 'Blocked';
+                                }
+                                
+                                // Show success message
+                                Swal.fire({
+                                    icon: 'success',
+                                    title: 'Success',
+                                    text: data.message,
+                                    confirmButtonColor: '#1877f2',
+                                    customClass: {
+                                        popup: 'rounded-2xl',
+                                        confirmButton: 'rounded-xl px-6 py-2.5 text-sm font-medium'
+                                    },
+                                    timer: 2000,
+                                    timerProgressBar: true
+                                });
+                            } else {
+                                Swal.fire({
+                                    icon: 'error',
+                                    title: 'Error',
+                                    text: data.message,
+                                    confirmButtonColor: '#ef4444',
+                                    customClass: {
+                                        popup: 'rounded-2xl',
+                                        confirmButton: 'rounded-xl px-6 py-2.5 text-sm font-medium'
+                                    }
+                                });
+                            }
+                        })
+                        .catch(error => {
+                            console.error('Error:', error);
+                            Swal.fire({
+                                icon: 'error',
+                                title: 'Error',
+                                text: 'Failed to update cash advance setting',
+                                confirmButtonColor: '#ef4444',
+                                customClass: {
+                                    popup: 'rounded-2xl',
+                                    confirmButton: 'rounded-xl px-6 py-2.5 text-sm font-medium'
+                                }
+                            });
+                        });
+                    }
+                });
+            }
+        });
+
+        const psgcCache = new Map();
+        const reverseGeocodeCache = new Map();
+
+        async function fetchJsonCached(url) {
+            if (!psgcCache.has(url)) {
+                psgcCache.set(url, fetch(url).then((response) => {
+                    if (!response.ok) {
+                        throw new Error(`Request failed: ${url}`);
+                    }
+
+                    return response.json();
+                }));
+            }
+
+            return psgcCache.get(url);
+        }
+
+        function normalizeLocationText(value) {
+            return String(value || '')
+                .toLowerCase()
+                .replace(/\(.*?\)/g, ' ')
+                .replace(/\b(city|municipality|province|region|barangay|of|the)\b/g, ' ')
+                .replace(/[^a-z0-9]+/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim();
+        }
+
+        function ensureHiddenInputValue(parentElement, inputId, value) {
+            if (!parentElement) {
+                return;
+            }
+
+            let hiddenInput = document.getElementById(inputId);
+            if (!hiddenInput) {
+                hiddenInput = document.createElement('input');
+                hiddenInput.type = 'hidden';
+                hiddenInput.id = inputId;
+                parentElement.appendChild(hiddenInput);
+            }
+
+            hiddenInput.value = value || '';
+        }
+
+        function findOptionByName(selectElement, expectedName) {
+            if (!selectElement || !expectedName) {
+                return null;
+            }
+
+            const normalizedExpected = normalizeLocationText(expectedName);
+            if (!normalizedExpected) {
+                return null;
+            }
+
+            return Array.from(selectElement.options).find((option) => {
+                const optionName = option.getAttribute('data-name') || option.textContent || '';
+                const normalizedOption = normalizeLocationText(optionName);
+
+                return normalizedOption === normalizedExpected
+                    || normalizedOption.includes(normalizedExpected)
+                    || normalizedExpected.includes(normalizedOption);
+            }) || null;
+        }
+
+        async function autoSelectDetectedLocation(reverse) {
+            const regionSelect = document.getElementById('region');
+            const provinceSelect = document.getElementById('province');
+            const citySelect = document.getElementById('city');
+            const barangaySelect = document.getElementById('barangay');
+
+            if (!regionSelect || !provinceSelect || !citySelect || !barangaySelect || !reverse) {
+                return {
+                    matchedRegion: false,
+                    matchedProvince: false,
+                    matchedCity: false,
+                    matchedBarangay: false
+                };
+            }
+
+            let matchedRegion = false;
+            let matchedProvince = false;
+            let matchedCity = false;
+            let matchedBarangay = false;
+
+            await loadRegions();
+            const regionOption = findOptionByName(regionSelect, reverse.regionName);
+            if (regionOption) {
+                regionSelect.value = regionOption.value;
+                ensureHiddenInputValue(regionSelect.parentElement, 'region_name', regionOption.getAttribute('data-name') || regionOption.textContent);
+                matchedRegion = true;
+                await loadProvinces(regionOption.value);
+            }
+
+            const provinceOption = findOptionByName(provinceSelect, reverse.provinceName);
+            if (provinceOption) {
+                provinceSelect.value = provinceOption.value;
+                ensureHiddenInputValue(provinceSelect.parentElement, 'province_name', provinceOption.getAttribute('data-name') || provinceOption.textContent);
+                matchedProvince = true;
+                await loadCities(provinceOption.value);
+            }
+
+            const cityOption = findOptionByName(citySelect, reverse.cityName);
+            if (cityOption) {
+                citySelect.value = cityOption.value;
+                ensureHiddenInputValue(citySelect.parentElement, 'city_name', cityOption.getAttribute('data-name') || cityOption.textContent);
+                matchedCity = true;
+                await loadBarangays(cityOption.value);
+            }
+
+            const barangayOption = findOptionByName(barangaySelect, reverse.barangayName);
+            if (barangayOption) {
+                barangaySelect.value = barangayOption.value;
+                ensureHiddenInputValue(barangaySelect.parentElement, 'barangay_name', barangayOption.getAttribute('data-name') || barangayOption.textContent);
+                matchedBarangay = true;
+            }
+
+            return { matchedRegion, matchedProvince, matchedCity, matchedBarangay };
+        }
+
+        async function requestCurrentPosition(options) {
+            if (!navigator.geolocation) {
+                return null;
+            }
+
+            return new Promise((resolve) => {
+                navigator.geolocation.getCurrentPosition(
+                    (position) => resolve({
+                        lat: Number(position.coords.latitude),
+                        lng: Number(position.coords.longitude),
+                        accuracy: Number(position.coords.accuracy) || null
+                    }),
+                    () => resolve(null),
+                    options
+                );
+            });
+        }
+
         // SLPC API Functions
         async function loadRegions() {
             const regionSelect = document.getElementById('region');
@@ -749,9 +1266,7 @@ $stats = getBranchStats();
             regionSelect.innerHTML = '<option value="">Loading regions...</option>';
             
             try {
-                const response = await fetch('https://psgc.gitlab.io/api/regions/');
-                if (!response.ok) throw new Error('Failed to load regions');
-                const data = await response.json();
+                const data = await fetchJsonCached('https://psgc.gitlab.io/api/regions/');
                 
                 regionSelect.innerHTML = '<option value="">Select Region</option>';
                 data.forEach(region => {
@@ -761,9 +1276,11 @@ $stats = getBranchStats();
                     option.setAttribute('data-name', region.name);
                     regionSelect.appendChild(option);
                 });
+                return data;
             } catch (error) {
                 console.error('Error loading regions:', error);
                 regionSelect.innerHTML = '<option value="">Error loading regions</option>';
+                return [];
             }
         }
 
@@ -784,13 +1301,29 @@ $stats = getBranchStats();
             
             if (!regionCode) return;
             
+            // Check if NCR (National Capital Region) - code starts with '13'
+            if (regionCode.startsWith('13')) {
+                provinceSelect.innerHTML = '<option value="N/A">N/A (NCR has no provinces)</option>';
+                provinceSelect.disabled = true;
+                // Set hidden province name
+                let hiddenProvinceName = document.getElementById('province_name');
+                if (!hiddenProvinceName) {
+                    hiddenProvinceName = document.createElement('input');
+                    hiddenProvinceName.type = 'hidden';
+                    hiddenProvinceName.id = 'province_name';
+                    provinceSelect.parentElement.appendChild(hiddenProvinceName);
+                }
+                hiddenProvinceName.value = 'N/A';
+                // Load cities directly from region for NCR
+                await loadCitiesFromRegion(regionCode);
+                return [];
+            }
+            
             provinceSelect.innerHTML = '<option value="">Loading provinces...</option>';
             provinceSelect.disabled = false;
             
             try {
-                const response = await fetch(`https://psgc.gitlab.io/api/regions/${regionCode}/provinces/`);
-                if (!response.ok) throw new Error('Failed to load provinces');
-                const data = await response.json();
+                const data = await fetchJsonCached(`https://psgc.gitlab.io/api/regions/${regionCode}/provinces/`);
                 
                 provinceSelect.innerHTML = '<option value="">Select Province</option>';
                 data.forEach(province => {
@@ -800,9 +1333,47 @@ $stats = getBranchStats();
                     option.setAttribute('data-name', province.name);
                     provinceSelect.appendChild(option);
                 });
+                return data;
             } catch (error) {
                 console.error('Error loading provinces:', error);
                 provinceSelect.innerHTML = '<option value="">Error loading provinces</option>';
+                return [];
+            }
+        }
+
+        async function loadCitiesFromRegion(regionCode) {
+            const citySelect = document.getElementById('city');
+            const barangaySelect = document.getElementById('barangay');
+            
+            if (!citySelect) return;
+            
+            citySelect.innerHTML = '<option value="">Select City</option>';
+            if (barangaySelect) barangaySelect.innerHTML = '<option value="">Select Barangay</option>';
+            
+            citySelect.disabled = true;
+            if (barangaySelect) barangaySelect.disabled = true;
+            
+            if (!regionCode) return;
+            
+            citySelect.innerHTML = '<option value="">Loading cities...</option>';
+            citySelect.disabled = false;
+            
+            try {
+                const data = await fetchJsonCached(`https://psgc.gitlab.io/api/regions/${regionCode}/cities-municipalities/`);
+                
+                citySelect.innerHTML = '<option value="">Select City</option>';
+                data.forEach(city => {
+                    const option = document.createElement('option');
+                    option.value = city.code;
+                    option.textContent = city.name;
+                    option.setAttribute('data-name', city.name);
+                    citySelect.appendChild(option);
+                });
+                return data;
+            } catch (error) {
+                console.error('Error loading cities from region:', error);
+                citySelect.innerHTML = '<option value="">Error loading cities</option>';
+                return [];
             }
         }
 
@@ -824,9 +1395,7 @@ $stats = getBranchStats();
             citySelect.disabled = false;
             
             try {
-                const response = await fetch(`https://psgc.gitlab.io/api/provinces/${provinceCode}/cities-municipalities/`);
-                if (!response.ok) throw new Error('Failed to load cities');
-                const data = await response.json();
+                const data = await fetchJsonCached(`https://psgc.gitlab.io/api/provinces/${provinceCode}/cities-municipalities/`);
                 
                 citySelect.innerHTML = '<option value="">Select City</option>';
                 data.forEach(city => {
@@ -836,9 +1405,11 @@ $stats = getBranchStats();
                     option.setAttribute('data-name', city.name);
                     citySelect.appendChild(option);
                 });
+                return data;
             } catch (error) {
                 console.error('Error loading cities:', error);
                 citySelect.innerHTML = '<option value="">Error loading cities</option>';
+                return [];
             }
         }
 
@@ -856,10 +1427,173 @@ $stats = getBranchStats();
             barangaySelect.disabled = false;
             
             try {
-                const response = await fetch(`https://psgc.gitlab.io/api/cities-municipalities/${cityCode}/barangays/`);
-                if (!response.ok) throw new Error('Failed to load barangays');
-                const data = await response.json();
+                const data = await fetchJsonCached(`https://psgc.gitlab.io/api/cities-municipalities/${cityCode}/barangays/`);
                 
+                barangaySelect.innerHTML = '<option value="">Select Barangay</option>';
+                data.forEach(barangay => {
+                    const option = document.createElement('option');
+                    option.value = barangay.code;
+                    option.textContent = barangay.name;
+                    option.setAttribute('data-name', barangay.name);
+                    barangaySelect.appendChild(option);
+                });
+                return data;
+            } catch (error) {
+                console.error('Error loading barangays:', error);
+                barangaySelect.innerHTML = '<option value="">Error loading barangays</option>';
+                return [];
+            }
+        }
+
+        // Helper functions for Edit Modal location dropdowns
+        async function loadRegionsForEdit() {
+            const regionSelect = document.getElementById('edit_region');
+            if (!regionSelect) return;
+
+            regionSelect.innerHTML = '<option value="">Loading regions...</option>';
+
+            try {
+                const data = await fetchJsonCached('https://psgc.gitlab.io/api/regions/');
+
+                regionSelect.innerHTML = '<option value="">Select Region</option>';
+                data.forEach(region => {
+                    const option = document.createElement('option');
+                    option.value = region.code;
+                    option.textContent = region.name;
+                    option.setAttribute('data-name', region.name);
+                    regionSelect.appendChild(option);
+                });
+            } catch (error) {
+                console.error('Error loading regions:', error);
+                regionSelect.innerHTML = '<option value="">Error loading regions</option>';
+            }
+        }
+
+        async function loadProvincesForEdit(regionCode) {
+            const provinceSelect = document.getElementById('edit_province');
+            const citySelect = document.getElementById('edit_city');
+            const barangaySelect = document.getElementById('edit_barangay');
+
+            if (!provinceSelect) return;
+
+            provinceSelect.innerHTML = '<option value="">Select Province</option>';
+            if (citySelect) citySelect.innerHTML = '<option value="">Select City</option>';
+            if (barangaySelect) barangaySelect.innerHTML = '<option value="">Select Barangay</option>';
+
+            if (!regionCode) return;
+
+            // Check if NCR (National Capital Region) - code starts with '13'
+            if (regionCode.startsWith('13')) {
+                provinceSelect.innerHTML = '<option value="N/A">N/A (NCR has no provinces)</option>';
+                provinceSelect.disabled = true;
+                // Set hidden province name
+                let hiddenProvinceName = document.getElementById('edit_province_name');
+                if (!hiddenProvinceName) {
+                    hiddenProvinceName = document.createElement('input');
+                    hiddenProvinceName.type = 'hidden';
+                    hiddenProvinceName.id = 'edit_province_name';
+                    provinceSelect.parentElement.appendChild(hiddenProvinceName);
+                }
+                hiddenProvinceName.value = 'N/A';
+                // Load cities directly from region for NCR
+                await loadCitiesForEditFromRegion(regionCode);
+                return;
+            }
+
+            provinceSelect.innerHTML = '<option value="">Loading provinces...</option>';
+            provinceSelect.disabled = false;
+
+            try {
+                const data = await fetchJsonCached(`https://psgc.gitlab.io/api/regions/${regionCode}/provinces/`);
+
+                provinceSelect.innerHTML = '<option value="">Select Province</option>';
+                data.forEach(province => {
+                    const option = document.createElement('option');
+                    option.value = province.code;
+                    option.textContent = province.name;
+                    option.setAttribute('data-name', province.name);
+                    provinceSelect.appendChild(option);
+                });
+            } catch (error) {
+                console.error('Error loading provinces:', error);
+                provinceSelect.innerHTML = '<option value="">Error loading provinces</option>';
+            }
+        }
+
+        async function loadCitiesForEditFromRegion(regionCode) {
+            const citySelect = document.getElementById('edit_city');
+            const barangaySelect = document.getElementById('edit_barangay');
+
+            if (!citySelect) return;
+
+            citySelect.innerHTML = '<option value="">Select City</option>';
+            if (barangaySelect) barangaySelect.innerHTML = '<option value="">Select Barangay</option>';
+
+            if (!regionCode) return;
+
+            citySelect.innerHTML = '<option value="">Loading cities...</option>';
+
+            try {
+                const data = await fetchJsonCached(`https://psgc.gitlab.io/api/regions/${regionCode}/cities-municipalities/`);
+
+                citySelect.innerHTML = '<option value="">Select City</option>';
+                data.forEach(city => {
+                    const option = document.createElement('option');
+                    option.value = city.code;
+                    option.textContent = city.name;
+                    option.setAttribute('data-name', city.name);
+                    citySelect.appendChild(option);
+                });
+            } catch (error) {
+                console.error('Error loading cities from region:', error);
+                citySelect.innerHTML = '<option value="">Error loading cities</option>';
+            }
+        }
+
+        async function loadCitiesForEdit(provinceCode) {
+            const citySelect = document.getElementById('edit_city');
+            const barangaySelect = document.getElementById('edit_barangay');
+
+            if (!citySelect) return;
+
+            citySelect.innerHTML = '<option value="">Select City</option>';
+            if (barangaySelect) barangaySelect.innerHTML = '<option value="">Select Barangay</option>';
+
+            if (!provinceCode) return;
+
+            citySelect.innerHTML = '<option value="">Loading cities...</option>';
+
+            try {
+                const data = await fetchJsonCached(`https://psgc.gitlab.io/api/provinces/${provinceCode}/cities-municipalities/`);
+
+                citySelect.innerHTML = '<option value="">Select City</option>';
+                data.forEach(city => {
+                    const option = document.createElement('option');
+                    option.value = city.code;
+                    option.textContent = city.name;
+                    option.setAttribute('data-name', city.name);
+                    citySelect.appendChild(option);
+                });
+            } catch (error) {
+                console.error('Error loading cities:', error);
+                citySelect.innerHTML = '<option value="">Error loading cities</option>';
+            }
+        }
+
+        async function loadBarangaysForEdit(cityCode) {
+            const barangaySelect = document.getElementById('edit_barangay');
+
+            if (!barangaySelect) return;
+
+            barangaySelect.innerHTML = '<option value="">Select Barangay</option>';
+
+            if (!cityCode) return;
+
+            barangaySelect.innerHTML = '<option value="">Loading barangays...</option>';
+
+            try {
+                const data = await fetchJsonCached(`https://psgc.gitlab.io/api/cities-municipalities/${cityCode}/barangays/`);
+
                 barangaySelect.innerHTML = '<option value="">Select Barangay</option>';
                 data.forEach(barangay => {
                     const option = document.createElement('option');
@@ -874,6 +1608,106 @@ $stats = getBranchStats();
             }
         }
 
+        async function autoSelectLocationForEdit(reverse) {
+            const regionSelect = document.getElementById('edit_region');
+            const provinceSelect = document.getElementById('edit_province');
+            const citySelect = document.getElementById('edit_city');
+            const barangaySelect = document.getElementById('edit_barangay');
+
+            if (!regionSelect || !provinceSelect || !citySelect || !barangaySelect) return;
+
+            // First, ensure regions are loaded
+            await loadRegionsForEdit();
+
+            // Try to find and select matching region by name
+            const regionNameLower = reverse.regionName?.toLowerCase();
+            if (regionNameLower) {
+                const regionOptions = Array.from(regionSelect.options);
+                const matchedRegion = regionOptions.find(opt =>
+                    opt.textContent.toLowerCase().includes(regionNameLower) ||
+                    regionNameLower.includes(opt.textContent.toLowerCase())
+                );
+                if (matchedRegion) {
+                    regionSelect.value = matchedRegion.value;
+                    // Update hidden region name
+                    let hiddenRegionName = document.getElementById('edit_region_name');
+                    if (!hiddenRegionName) {
+                        hiddenRegionName = document.createElement('input');
+                        hiddenRegionName.type = 'hidden';
+                        hiddenRegionName.id = 'edit_region_name';
+                        regionSelect.parentElement.appendChild(hiddenRegionName);
+                    }
+                    hiddenRegionName.value = matchedRegion.getAttribute('data-name') || '';
+                    await loadProvincesForEdit(matchedRegion.value);
+                }
+            }
+
+            // Try to find and select matching province
+            const provinceNameLower = reverse.provinceName?.toLowerCase();
+            if (provinceNameLower && provinceSelect.options.length > 1) {
+                const provinceOptions = Array.from(provinceSelect.options);
+                const matchedProvince = provinceOptions.find(opt =>
+                    opt.textContent.toLowerCase().includes(provinceNameLower) ||
+                    provinceNameLower.includes(opt.textContent.toLowerCase())
+                );
+                if (matchedProvince) {
+                    provinceSelect.value = matchedProvince.value;
+                    let hiddenProvinceName = document.getElementById('edit_province_name');
+                    if (!hiddenProvinceName) {
+                        hiddenProvinceName = document.createElement('input');
+                        hiddenProvinceName.type = 'hidden';
+                        hiddenProvinceName.id = 'edit_province_name';
+                        provinceSelect.parentElement.appendChild(hiddenProvinceName);
+                    }
+                    hiddenProvinceName.value = matchedProvince.getAttribute('data-name') || '';
+                    await loadCitiesForEdit(matchedProvince.value);
+                }
+            }
+
+            // Try to find and select matching city
+            const cityNameLower = reverse.cityName?.toLowerCase();
+            if (cityNameLower && citySelect.options.length > 1) {
+                const cityOptions = Array.from(citySelect.options);
+                const matchedCity = cityOptions.find(opt =>
+                    opt.textContent.toLowerCase().includes(cityNameLower) ||
+                    cityNameLower.includes(opt.textContent.toLowerCase())
+                );
+                if (matchedCity) {
+                    citySelect.value = matchedCity.value;
+                    let hiddenCityName = document.getElementById('edit_city_name');
+                    if (!hiddenCityName) {
+                        hiddenCityName = document.createElement('input');
+                        hiddenCityName.type = 'hidden';
+                        hiddenCityName.id = 'edit_city_name';
+                        citySelect.parentElement.appendChild(hiddenCityName);
+                    }
+                    hiddenCityName.value = matchedCity.getAttribute('data-name') || '';
+                    await loadBarangaysForEdit(matchedCity.value);
+                }
+            }
+
+            // Try to find and select matching barangay
+            const barangayNameLower = reverse.barangayName?.toLowerCase();
+            if (barangayNameLower && barangaySelect.options.length > 1) {
+                const barangayOptions = Array.from(barangaySelect.options);
+                const matchedBarangay = barangayOptions.find(opt =>
+                    opt.textContent.toLowerCase().includes(barangayNameLower) ||
+                    barangayNameLower.includes(opt.textContent.toLowerCase())
+                );
+                if (matchedBarangay) {
+                    barangaySelect.value = matchedBarangay.value;
+                    let hiddenBarangayName = document.getElementById('edit_barangay_name');
+                    if (!hiddenBarangayName) {
+                        hiddenBarangayName = document.createElement('input');
+                        hiddenBarangayName.type = 'hidden';
+                        hiddenBarangayName.id = 'edit_barangay_name';
+                        barangaySelect.parentElement.appendChild(hiddenBarangayName);
+                    }
+                    hiddenBarangayName.value = matchedBarangay.getAttribute('data-name') || '';
+                }
+            }
+        }
+
         // Helper function to show error messages
         function showError(message) {
             Swal.fire({
@@ -885,21 +1719,100 @@ $stats = getBranchStats();
         }
 
         // Helper function to show success messages
-        function showSuccess(message, callback) {
+        function showSuccess(message) {
             Swal.fire({
                 title: 'Success!',
                 text: message,
                 icon: 'success',
                 confirmButtonColor: '#1877f2'
             }).then(() => {
-                if (callback) callback();
-                else {
-                    const urlParams = new URLSearchParams(window.location.search);
-                    const page = urlParams.get('page') || '1';
-                    const perPage = urlParams.get('per_page') || '10';
-                    window.location.href = `branches.php?page=${page}&per_page=${perPage}`;
-                }
+                // Reload the page to reflect changes
+                setTimeout(() => {
+                    window.location.reload();
+                }, 500);
             });
+        }
+
+        function buildGeocodeDisplayLabel(result) {
+            if (!result) {
+                return '';
+            }
+
+            const address = result.address || {};
+            const streetName = address.road || address.pedestrian || address.residential || address.footway || address.path || address.cycleway || address.service || '';
+            const houseNumber = address.house_number || '';
+            const buildingName = address.building || address.amenity || '';
+            const streetLabel = [houseNumber, streetName, buildingName].filter(Boolean).join(' ').trim();
+
+            if (streetLabel) {
+                return streetLabel;
+            }
+
+            const areaLabel = [
+                address.suburb || address.neighbourhood || address.quarter || address.village || address.hamlet || address.barangay,
+                address.city || address.town || address.municipality,
+                address.state || address.province,
+                address.region
+            ].filter(Boolean).join(', ');
+
+            return areaLabel || result.display_name || '';
+        }
+
+        async function getCurrentDeviceLocation() {
+            if (!navigator.geolocation) {
+                return null;
+            }
+
+            const quickReading = await requestCurrentPosition({
+                enableHighAccuracy: false,
+                timeout: 3500,
+                maximumAge: 300000
+            });
+
+            if (quickReading) {
+                return quickReading;
+            }
+
+            return requestCurrentPosition({
+                enableHighAccuracy: true,
+                timeout: 8000,
+                maximumAge: 30000
+            });
+        }
+
+        async function reverseGeocodeCoordinates(lat, lng) {
+            try {
+                const cacheKey = `${Number(lat).toFixed(5)},${Number(lng).toFixed(5)}`;
+                if (reverseGeocodeCache.has(cacheKey)) {
+                    return reverseGeocodeCache.get(cacheKey);
+                }
+
+                const response = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lng)}&zoom=18&addressdetails=1`);
+                if (!response.ok) {
+                    return null;
+                }
+
+                const data = await response.json();
+                const address = data.address || {};
+                const streetParts = [
+                    address.house_number,
+                    address.road || address.pedestrian || address.residential || address.footway || address.path || address.cycleway || address.service
+                ].filter(Boolean);
+
+                const reverseResult = {
+                    fullAddress: data.display_name || '',
+                    streetAddress: streetParts.join(' ').trim(),
+                    barangayName: address.suburb || address.neighbourhood || address.quarter || address.village || address.hamlet || address.city_district || '',
+                    cityName: address.city || address.town || address.municipality || address.county || '',
+                    provinceName: address.state || address.province || '',
+                    regionName: address.region || address.state_district || ''
+                };
+                reverseGeocodeCache.set(cacheKey, reverseResult);
+                return reverseResult;
+            } catch (error) {
+                console.error('Reverse geocoding error:', error);
+                return null;
+            }
         }
 
         // Add Branch Modal
@@ -915,6 +1828,10 @@ $stats = getBranchStats();
                         <div class="mb-4">
                             <label class="block text-sm font-medium text-gray-700 mb-1">Street Address *</label>
                             <input type="text" id="address" class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" placeholder="House/Building No., Street Name" required>
+                            <div class="mt-2 flex flex-wrap gap-2">
+                                <button type="button" id="useCurrentLocationBtn" class="px-3 py-2 bg-emerald-600 text-white rounded-lg text-xs font-medium hover:bg-emerald-700 transition-colors">Use Current Location</button>
+                                <span id="currentLocationStatus" class="text-xs text-gray-500 self-center">Capture this branch directly from your device GPS.</span>
+                            </div>
                         </div>
                         <div class="grid grid-cols-2 gap-4 mb-4">
                             <div>
@@ -949,10 +1866,7 @@ $stats = getBranchStats();
                                 <label class="block text-sm font-medium text-gray-700 mb-1">Contact Number *</label>
                                 <input type="tel" id="contact" class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" placeholder="09171234567" required>
                             </div>
-                            <div>
-                                <label class="block text-sm font-medium text-gray-700 mb-1">Email *</label>
-                                <input type="email" id="email" class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" placeholder="branch@tinmig.com" required>
-                            </div>
+                            
                         </div>
                         <div class="grid grid-cols-2 gap-4 mb-4">
                             <div>
@@ -982,6 +1896,8 @@ $stats = getBranchStats();
                     const provinceSelect = document.getElementById('province');
                     const citySelect = document.getElementById('city');
                     const barangaySelect = document.getElementById('barangay');
+                    const useCurrentLocationBtn = document.getElementById('useCurrentLocationBtn');
+                    const currentLocationStatus = document.getElementById('currentLocationStatus');
                     
                     if (regionSelect) {
                         regionSelect.addEventListener('change', function() {
@@ -1000,7 +1916,7 @@ $stats = getBranchStats();
                     }
                     
                     if (provinceSelect) {
-                        provinceSelect.addEventListener('change', function() {
+                        provinceSelect.addEventListener('change', async function() {
                             const selectedOption = this.options[this.selectedIndex];
                             const provinceName = selectedOption.getAttribute('data-name') || '';
                             let hiddenProvinceName = document.getElementById('province_name');
@@ -1011,7 +1927,15 @@ $stats = getBranchStats();
                                 this.parentElement.appendChild(hiddenProvinceName);
                             }
                             hiddenProvinceName.value = provinceName;
-                            loadCities(this.value);
+                            // If NCR (province value is N/A), load cities from region instead
+                            if (this.value === 'N/A') {
+                                const regionCode = document.getElementById('region')?.value;
+                                if (regionCode) {
+                                    await loadCitiesFromRegion(regionCode);
+                                }
+                            } else {
+                                await loadCities(this.value);
+                            }
                         });
                     }
                     
@@ -1045,8 +1969,77 @@ $stats = getBranchStats();
                             hiddenBarangayName.value = barangayName;
                         });
                     }
+
+                    if (useCurrentLocationBtn) {
+                        useCurrentLocationBtn.addEventListener('click', async () => {
+                            useCurrentLocationBtn.disabled = true;
+                            if (currentLocationStatus) {
+                                currentLocationStatus.textContent = 'Detecting your current location...';
+                            }
+
+                            const location = await getCurrentDeviceLocation();
+                            if (!location) {
+                                if (currentLocationStatus) {
+                                    currentLocationStatus.textContent = 'Could not read your current location.';
+                                }
+                                useCurrentLocationBtn.disabled = false;
+                                Swal.fire('Location Unavailable', 'Please allow location access and try again.', 'warning');
+                                return;
+                            }
+
+                            const reverse = await reverseGeocodeCoordinates(location.lat, location.lng);
+                            if (!reverse) {
+                                if (currentLocationStatus) {
+                                    currentLocationStatus.textContent = 'Location found, but address lookup failed.';
+                                }
+                                useCurrentLocationBtn.disabled = false;
+                                Swal.fire('Address Lookup Failed', 'We got the GPS point, but could not resolve the branch address details.', 'warning');
+                                return;
+                            }
+
+                            const addressInput = document.getElementById('address');
+                            if (addressInput) {
+                                addressInput.value = reverse.streetAddress || reverse.fullAddress || '';
+                            }
+
+                            const matchedLocation = await autoSelectDetectedLocation(reverse);
+
+                            let hiddenLocationLatitude = document.getElementById('location_latitude');
+                            if (!hiddenLocationLatitude) {
+                                hiddenLocationLatitude = document.createElement('input');
+                                hiddenLocationLatitude.type = 'hidden';
+                                hiddenLocationLatitude.id = 'location_latitude';
+                                document.getElementById('branchForm')?.appendChild(hiddenLocationLatitude);
+                            }
+                            hiddenLocationLatitude.value = String(location.lat);
+
+                            let hiddenLocationLongitude = document.getElementById('location_longitude');
+                            if (!hiddenLocationLongitude) {
+                                hiddenLocationLongitude = document.createElement('input');
+                                hiddenLocationLongitude.type = 'hidden';
+                                hiddenLocationLongitude.id = 'location_longitude';
+                                document.getElementById('branchForm')?.appendChild(hiddenLocationLongitude);
+                            }
+                            hiddenLocationLongitude.value = String(location.lng);
+
+                            if (currentLocationStatus) {
+                                const locationSummary = [reverse.barangayName, reverse.cityName, reverse.provinceName].filter(Boolean).join(', ');
+                                const accuracyText = location.accuracy ? ` Accuracy about ${Math.round(location.accuracy)} m.` : '';
+                                const autoFillText = matchedLocation.matchedBarangay
+                                    ? ' Region, province, city, and barangay were auto-filled.'
+                                    : matchedLocation.matchedCity
+                                        ? ' Region, province, and city were auto-filled. Please confirm barangay.'
+                                        : matchedLocation.matchedRegion
+                                            ? ' Part of the address was auto-filled. Please review the remaining fields.'
+                                            : ' Please review the detected address before saving.';
+                                currentLocationStatus.textContent = `Current location saved.${accuracyText} ${locationSummary}${autoFillText}`;
+                            }
+
+                            useCurrentLocationBtn.disabled = false;
+                        });
+                    }
                 },
-                preConfirm: () => {
+                preConfirm: async () => {
                     const branchName = document.getElementById('branch_name')?.value.trim();
                     const address = document.getElementById('address')?.value.trim();
                     const region = document.getElementById('region')?.value;
@@ -1054,7 +2047,6 @@ $stats = getBranchStats();
                     const city = document.getElementById('city')?.value;
                     const barangay = document.getElementById('barangay')?.value;
                     const contact = document.getElementById('contact')?.value.trim();
-                    const email = document.getElementById('email')?.value.trim();
                     const manager = document.getElementById('manager')?.value.trim();
                     const status = document.getElementById('status')?.value;
                     
@@ -1062,8 +2054,10 @@ $stats = getBranchStats();
                     const provinceName = document.getElementById('province_name')?.value || '';
                     const cityName = document.getElementById('city_name')?.value || '';
                     const barangayName = document.getElementById('barangay_name')?.value || '';
+                    const locationLatitudeFromDevice = document.getElementById('location_latitude')?.value || '';
+                    const locationLongitudeFromDevice = document.getElementById('location_longitude')?.value || '';
                     
-                    if (!branchName || !address || !region || !province || !city || !barangay || !contact || !email || !manager) {
+                    if (!branchName || !address || !region || !province || !city || !barangay || !contact || !manager) {
                         Swal.showValidationMessage('Please fill in all required fields');
                         return false;
                     }
@@ -1074,10 +2068,22 @@ $stats = getBranchStats();
                         return false;
                     }
                     
-                    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-                    if (!emailRegex.test(email)) {
-                        Swal.showValidationMessage('Please enter a valid email address');
-                        return false;
+                    let resolvedLatitude = locationLatitudeFromDevice;
+                    let resolvedLongitude = locationLongitudeFromDevice;
+
+                    if (!resolvedLatitude || !resolvedLongitude) {
+                        const fullAddress = [address, barangayName, cityName, provinceName, regionName, 'Philippines']
+                            .filter(Boolean)
+                            .join(', ');
+                        Swal.showLoading();
+                        const geocodeResult = await geocodeAddressFull(fullAddress);
+                        if (!geocodeResult) {
+                            Swal.showValidationMessage('We could not locate this branch yet. Use Current Location or enter a more specific street/building address.');
+                            return false;
+                        }
+
+                        resolvedLatitude = geocodeResult.lat;
+                        resolvedLongitude = geocodeResult.lng;
                     }
                     
                     return {
@@ -1091,8 +2097,9 @@ $stats = getBranchStats();
                         cityName,
                         barangay,
                         barangayName,
+                        locationLatitude: resolvedLatitude,
+                        locationLongitude: resolvedLongitude,
                         contact: contactClean,
-                        email,
                         manager,
                         status
                     };
@@ -1111,8 +2118,9 @@ $stats = getBranchStats();
                     formData.append('city_name', result.value.cityName);
                     formData.append('barangay', result.value.barangay);
                     formData.append('barangay_name', result.value.barangayName);
+                    formData.append('location_latitude', String(result.value.locationLatitude));
+                    formData.append('location_longitude', String(result.value.locationLongitude));
                     formData.append('contact', result.value.contact);
-                    formData.append('email', result.value.email);
                     formData.append('manager', result.value.manager);
                     formData.append('status', result.value.status);
                     
@@ -1149,7 +2157,7 @@ $stats = getBranchStats();
             Swal.fire({
                 title: 'Edit Branch',
                 html: `
-                    <form id="editBranchForm" class="text-left">
+                    <form id="editBranchForm" class="text-left" style="max-height: 60vh; overflow-y: auto; padding-right: 10px;">
                         <div class="mb-4">
                             <label class="block text-sm font-medium text-gray-700 mb-1">Branch Name *</label>
                             <input type="text" id="edit_branch_name" class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" value="${escapeHtml(branchData.name)}" required>
@@ -1160,16 +2168,45 @@ $stats = getBranchStats();
                         <div class="mb-4">
                             <label class="block text-sm font-medium text-gray-700 mb-1">Street Address *</label>
                             <input type="text" id="edit_address" class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" value="${escapeHtml(branchData.address)}" required>
+                            <div class="mt-2 flex flex-wrap gap-2">
+                                <button type="button" id="editUseCurrentLocationBtn" class="px-3 py-2 bg-emerald-600 text-white rounded-lg text-xs font-medium hover:bg-emerald-700 transition-colors">Use Current Location</button>
+                                <span id="editCurrentLocationStatus" class="text-xs text-gray-500 self-center">Update this branch from your current device location.</span>
+                            </div>
+                        </div>
+                        <div class="grid grid-cols-2 gap-4 mb-4">
+                            <div>
+                                <label class="block text-sm font-medium text-gray-700 mb-1">Region *</label>
+                                <select id="edit_region" class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" required>
+                                    <option value="">Select Region</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label class="block text-sm font-medium text-gray-700 mb-1">Province *</label>
+                                <select id="edit_province" class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" required>
+                                    <option value="">Select Province</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div class="grid grid-cols-2 gap-4 mb-4">
+                            <div>
+                                <label class="block text-sm font-medium text-gray-700 mb-1">City *</label>
+                                <select id="edit_city" class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" required>
+                                    <option value="">Select City</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label class="block text-sm font-medium text-gray-700 mb-1">Barangay *</label>
+                                <select id="edit_barangay" class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" required>
+                                    <option value="">Select Barangay</option>
+                                </select>
+                            </div>
                         </div>
                         <div class="grid grid-cols-2 gap-4 mb-4">
                             <div>
                                 <label class="block text-sm font-medium text-gray-700 mb-1">Contact Number *</label>
                                 <input type="tel" id="edit_contact" class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" value="${escapeHtml(branchData.contact)}" required>
                             </div>
-                            <div>
-                                <label class="block text-sm font-medium text-gray-700 mb-1">Email *</label>
-                                <input type="email" id="edit_email" class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" value="${escapeHtml(branchData.email || '')}" required>
-                            </div>
+                            
                         </div>
                         <div class="grid grid-cols-2 gap-4 mb-4">
                             <div>
@@ -1187,42 +2224,285 @@ $stats = getBranchStats();
                         </div>
                     </form>
                 `,
-                width: '600px',
+                width: '700px',
                 showCancelButton: true,
                 confirmButtonText: 'Update Branch',
                 confirmButtonColor: '#1877f2',
                 cancelButtonColor: '#6b7280',
-                preConfirm: () => {
+                didOpen: async () => {
+                    const regionSelect = document.getElementById('edit_region');
+                    const provinceSelect = document.getElementById('edit_province');
+                    const citySelect = document.getElementById('edit_city');
+                    const barangaySelect = document.getElementById('edit_barangay');
+                    const useCurrentLocationBtn = document.getElementById('editUseCurrentLocationBtn');
+                    const currentLocationStatus = document.getElementById('editCurrentLocationStatus');
+
+                    // Load regions first
+                    await loadRegionsForEdit();
+
+                    // Pre-select existing region if available
+                    if (branchData.regionCode && regionSelect) {
+                        regionSelect.value = branchData.regionCode;
+                        // Create hidden input for region name
+                        let hiddenRegionName = document.getElementById('edit_region_name');
+                        if (!hiddenRegionName) {
+                            hiddenRegionName = document.createElement('input');
+                            hiddenRegionName.type = 'hidden';
+                            hiddenRegionName.id = 'edit_region_name';
+                            regionSelect.parentElement.appendChild(hiddenRegionName);
+                        }
+                        hiddenRegionName.value = branchData.regionName || '';
+                        // Load provinces for this region
+                        await loadProvincesForEdit(branchData.regionCode);
+                    }
+
+                    // Pre-select existing province if available
+                    if (branchData.provinceCode && provinceSelect) {
+                        provinceSelect.value = branchData.provinceCode;
+                        let hiddenProvinceName = document.getElementById('edit_province_name');
+                        if (!hiddenProvinceName) {
+                            hiddenProvinceName = document.createElement('input');
+                            hiddenProvinceName.type = 'hidden';
+                            hiddenProvinceName.id = 'edit_province_name';
+                            provinceSelect.parentElement.appendChild(hiddenProvinceName);
+                        }
+                        hiddenProvinceName.value = branchData.provinceName || '';
+                        // Load cities - from region if NCR (N/A province), otherwise from province
+                        if (branchData.provinceCode === 'N/A' && branchData.regionCode) {
+                            await loadCitiesForEditFromRegion(branchData.regionCode);
+                        } else {
+                            await loadCitiesForEdit(branchData.provinceCode);
+                        }
+                    }
+
+                    // Pre-select existing city if available
+                    if (branchData.cityCode && citySelect) {
+                        citySelect.value = branchData.cityCode;
+                        let hiddenCityName = document.getElementById('edit_city_name');
+                        if (!hiddenCityName) {
+                            hiddenCityName = document.createElement('input');
+                            hiddenCityName.type = 'hidden';
+                            hiddenCityName.id = 'edit_city_name';
+                            citySelect.parentElement.appendChild(hiddenCityName);
+                        }
+                        hiddenCityName.value = branchData.cityName || '';
+                        // Load barangays for this city
+                        await loadBarangaysForEdit(branchData.cityCode);
+                    }
+
+                    // Pre-select existing barangay if available
+                    if (branchData.barangayCode && barangaySelect) {
+                        barangaySelect.value = branchData.barangayCode;
+                        let hiddenBarangayName = document.getElementById('edit_barangay_name');
+                        if (!hiddenBarangayName) {
+                            hiddenBarangayName = document.createElement('input');
+                            hiddenBarangayName.type = 'hidden';
+                            hiddenBarangayName.id = 'edit_barangay_name';
+                            barangaySelect.parentElement.appendChild(hiddenBarangayName);
+                        }
+                        hiddenBarangayName.value = branchData.barangayName || '';
+                    }
+
+                    // Set up cascading dropdown behavior
+                    if (regionSelect) {
+                        regionSelect.addEventListener('change', async function() {
+                            const selectedOption = this.options[this.selectedIndex];
+                            const regionName = selectedOption.getAttribute('data-name') || '';
+                            let hiddenRegionName = document.getElementById('edit_region_name');
+                            if (!hiddenRegionName) {
+                                hiddenRegionName = document.createElement('input');
+                                hiddenRegionName.type = 'hidden';
+                                hiddenRegionName.id = 'edit_region_name';
+                                this.parentElement.appendChild(hiddenRegionName);
+                            }
+                            hiddenRegionName.value = regionName;
+                            await loadProvincesForEdit(this.value);
+                            // Clear dependent fields
+                            if (citySelect) citySelect.innerHTML = '<option value="">Select City</option>';
+                            if (barangaySelect) barangaySelect.innerHTML = '<option value="">Select Barangay</option>';
+                        });
+                    }
+
+                    if (provinceSelect) {
+                        provinceSelect.addEventListener('change', async function() {
+                            const selectedOption = this.options[this.selectedIndex];
+                            const provinceName = selectedOption.getAttribute('data-name') || '';
+                            let hiddenProvinceName = document.getElementById('edit_province_name');
+                            if (!hiddenProvinceName) {
+                                hiddenProvinceName = document.createElement('input');
+                                hiddenProvinceName.type = 'hidden';
+                                hiddenProvinceName.id = 'edit_province_name';
+                                this.parentElement.appendChild(hiddenProvinceName);
+                            }
+                            hiddenProvinceName.value = provinceName;
+                            // If NCR (province value is N/A), load cities from region instead
+                            if (this.value === 'N/A') {
+                                const regionCode = regionSelect?.value;
+                                if (regionCode) {
+                                    await loadCitiesForEditFromRegion(regionCode);
+                                }
+                            } else {
+                                await loadCitiesForEdit(this.value);
+                            }
+                            if (barangaySelect) barangaySelect.innerHTML = '<option value="">Select Barangay</option>';
+                        });
+                    }
+
+                    if (citySelect) {
+                        citySelect.addEventListener('change', async function() {
+                            const selectedOption = this.options[this.selectedIndex];
+                            const cityName = selectedOption.getAttribute('data-name') || '';
+                            let hiddenCityName = document.getElementById('edit_city_name');
+                            if (!hiddenCityName) {
+                                hiddenCityName = document.createElement('input');
+                                hiddenCityName.type = 'hidden';
+                                hiddenCityName.id = 'edit_city_name';
+                                this.parentElement.appendChild(hiddenCityName);
+                            }
+                            hiddenCityName.value = cityName;
+                            await loadBarangaysForEdit(this.value);
+                        });
+                    }
+
+                    if (barangaySelect) {
+                        barangaySelect.addEventListener('change', function() {
+                            const selectedOption = this.options[this.selectedIndex];
+                            const barangayName = selectedOption.getAttribute('data-name') || '';
+                            let hiddenBarangayName = document.getElementById('edit_barangay_name');
+                            if (!hiddenBarangayName) {
+                                hiddenBarangayName = document.createElement('input');
+                                hiddenBarangayName.type = 'hidden';
+                                hiddenBarangayName.id = 'edit_barangay_name';
+                                this.parentElement.appendChild(hiddenBarangayName);
+                            }
+                            hiddenBarangayName.value = barangayName;
+                        });
+                    }
+
+                    // Use Current Location button handler
+                    if (useCurrentLocationBtn) {
+                        useCurrentLocationBtn.addEventListener('click', async () => {
+                            useCurrentLocationBtn.disabled = true;
+                            if (currentLocationStatus) {
+                                currentLocationStatus.textContent = 'Getting your precise branch location...';
+                            }
+
+                            const location = await getCurrentDeviceLocation();
+                            if (!location) {
+                                if (currentLocationStatus) {
+                                    currentLocationStatus.textContent = 'Could not read your current location.';
+                                }
+                                useCurrentLocationBtn.disabled = false;
+                                Swal.fire('Location Unavailable', 'Please allow location access and try again.', 'warning');
+                                return;
+                            }
+
+                            const reverse = await reverseGeocodeCoordinates(location.lat, location.lng);
+                            if (!reverse) {
+                                if (currentLocationStatus) {
+                                    currentLocationStatus.textContent = 'Location found, but address lookup failed.';
+                                }
+                                useCurrentLocationBtn.disabled = false;
+                                Swal.fire('Address Lookup Failed', 'We got the GPS point, but could not resolve the branch address details.', 'warning');
+                                return;
+                            }
+
+                            const addressInput = document.getElementById('edit_address');
+                            if (addressInput) {
+                                addressInput.value = reverse.streetAddress || reverse.fullAddress || '';
+                            }
+
+                            // Auto-select location from GPS
+                            await autoSelectLocationForEdit(reverse);
+
+                            let hiddenLocationLatitude = document.getElementById('edit_location_latitude');
+                            if (!hiddenLocationLatitude) {
+                                hiddenLocationLatitude = document.createElement('input');
+                                hiddenLocationLatitude.type = 'hidden';
+                                hiddenLocationLatitude.id = 'edit_location_latitude';
+                                document.getElementById('editBranchForm')?.appendChild(hiddenLocationLatitude);
+                            }
+                            hiddenLocationLatitude.value = String(location.lat);
+
+                            let hiddenLocationLongitude = document.getElementById('edit_location_longitude');
+                            if (!hiddenLocationLongitude) {
+                                hiddenLocationLongitude = document.createElement('input');
+                                hiddenLocationLongitude.type = 'hidden';
+                                hiddenLocationLongitude.id = 'edit_location_longitude';
+                                document.getElementById('editBranchForm')?.appendChild(hiddenLocationLongitude);
+                            }
+                            hiddenLocationLongitude.value = String(location.lng);
+
+                            if (currentLocationStatus) {
+                                const locationSummary = [reverse.barangayName, reverse.cityName, reverse.provinceName].filter(Boolean).join(', ');
+                                const accuracyText = location.accuracy ? ` Accuracy about ${Math.round(location.accuracy)} m.` : '';
+                                currentLocationStatus.textContent = `Current location saved.${accuracyText} ${locationSummary}`;
+                            }
+
+                            useCurrentLocationBtn.disabled = false;
+                        });
+                    }
+                },
+                preConfirm: async () => {
                     const branchName = document.getElementById('edit_branch_name')?.value.trim();
                     const address = document.getElementById('edit_address')?.value.trim();
+                    const regionCode = document.getElementById('edit_region')?.value;
+                    const regionName = document.getElementById('edit_region_name')?.value || branchData.regionName || '';
+                    const provinceCode = document.getElementById('edit_province')?.value;
+                    const provinceName = document.getElementById('edit_province_name')?.value || branchData.provinceName || '';
+                    const cityCode = document.getElementById('edit_city')?.value;
+                    const cityName = document.getElementById('edit_city_name')?.value || branchData.cityName || '';
+                    const barangayCode = document.getElementById('edit_barangay')?.value;
+                    const barangayName = document.getElementById('edit_barangay_name')?.value || branchData.barangayName || '';
+                    const locationLatitudeFromDevice = document.getElementById('edit_location_latitude')?.value || '';
+                    const locationLongitudeFromDevice = document.getElementById('edit_location_longitude')?.value || '';
                     const contact = document.getElementById('edit_contact')?.value.trim();
-                    const email = document.getElementById('edit_email')?.value.trim();
                     const manager = document.getElementById('edit_manager')?.value.trim();
                     const status = document.getElementById('edit_status')?.value;
-                    
-                    if (!branchName || !address || !contact || !email || !manager) {
+
+                    if (!branchName || !address || !regionCode || !provinceCode || !cityCode || !barangayCode || !contact || !manager) {
                         Swal.showValidationMessage('Please fill in all required fields');
                         return false;
                     }
-                    
+
                     const contactClean = contact.replace(/\D/g, '');
                     if (contactClean.length < 10 || contactClean.length > 13) {
                         Swal.showValidationMessage('Please enter a valid contact number (10-13 digits)');
                         return false;
                     }
-                    
-                    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-                    if (!emailRegex.test(email)) {
-                        Swal.showValidationMessage('Please enter a valid email address');
-                        return false;
+
+                    // Use existing coordinates if not updated via GPS
+                    let resolvedLatitude = locationLatitudeFromDevice || branchData.latitude || '';
+                    let resolvedLongitude = locationLongitudeFromDevice || branchData.longitude || '';
+
+                    // If no coordinates available, try to geocode the address
+                    if (!resolvedLatitude || !resolvedLongitude) {
+                        const fullAddress = [address, barangayName, cityName, provinceName, regionName, 'Philippines'].filter(Boolean).join(', ');
+                        Swal.showLoading();
+                        const geocodeResult = await geocodeAddressFull(fullAddress);
+                        if (!geocodeResult) {
+                            Swal.showValidationMessage('We could not locate this branch. Please enter a more specific address or use Current Location.');
+                            return false;
+                        }
+                        resolvedLatitude = geocodeResult.lat;
+                        resolvedLongitude = geocodeResult.lng;
                     }
-                    
+
                     return {
                         originalCode: branchData.code,
                         branchName,
                         address,
+                        regionCode,
+                        regionName,
+                        provinceCode,
+                        provinceName,
+                        cityCode,
+                        cityName,
+                        barangayCode,
+                        barangayName,
+                        locationLatitude: resolvedLatitude,
+                        locationLongitude: resolvedLongitude,
                         contact: contactClean,
-                        email,
                         manager,
                         status
                     };
@@ -1234,8 +2514,17 @@ $stats = getBranchStats();
                     formData.append('original_code', result.value.originalCode);
                     formData.append('branch_name', result.value.branchName);
                     formData.append('address', result.value.address);
+                    formData.append('region', result.value.regionCode);
+                    formData.append('region_name', result.value.regionName);
+                    formData.append('province', result.value.provinceCode);
+                    formData.append('province_name', result.value.provinceName);
+                    formData.append('city', result.value.cityCode);
+                    formData.append('city_name', result.value.cityName);
+                    formData.append('barangay', result.value.barangayCode);
+                    formData.append('barangay_name', result.value.barangayName);
+                    formData.append('location_latitude', String(result.value.locationLatitude));
+                    formData.append('location_longitude', String(result.value.locationLongitude));
                     formData.append('contact', result.value.contact);
-                    formData.append('email', result.value.email);
                     formData.append('manager', result.value.manager);
                     formData.append('status', result.value.status);
                     
@@ -1327,11 +2616,20 @@ $stats = getBranchStats();
                 e.preventDefault();
                 const btn = e.target;
                 const branchData = {
-                    name: btn.dataset.branchName,
                     code: btn.dataset.branchCode,
+                    name: btn.dataset.branchName,
                     address: btn.dataset.address,
+                    regionCode: btn.dataset.regionCode,
+                    regionName: btn.dataset.regionName,
+                    provinceCode: btn.dataset.provinceCode,
+                    provinceName: btn.dataset.provinceName,
+                    cityCode: btn.dataset.cityCode,
+                    cityName: btn.dataset.cityName,
+                    barangayCode: btn.dataset.barangayCode,
+                    barangayName: btn.dataset.barangayName,
+                    latitude: btn.dataset.branchLatitude || '',
+                    longitude: btn.dataset.branchLongitude || '',
                     contact: btn.dataset.contact,
-                    email: btn.dataset.email || '',
                     manager: btn.dataset.manager,
                     status: btn.dataset.status
                 };
@@ -1361,12 +2659,17 @@ $stats = getBranchStats();
         let branchMarkers = {};
 
         // Geocode using Nominatim API
-        async function geocodeAddress(address) {
+        async function geocodeAddressFull(address) {
             try {
-                const response = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(address)}`);
+                const response = await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=1&countrycodes=ph&q=${encodeURIComponent(address)}`);
                 const data = await response.json();
                 if (data && data.length > 0) {
-                    return { lat: parseFloat(data[0].lat), lng: parseFloat(data[0].lon) };
+                    return {
+                        lat: parseFloat(data[0].lat),
+                        lng: parseFloat(data[0].lon),
+                        displayLabel: buildGeocodeDisplayLabel(data[0]),
+                        raw: data[0]
+                    };
                 }
                 return null;
             } catch (error) {
@@ -1391,9 +2694,18 @@ $stats = getBranchStats();
         async function loadBranchMarkers() {
             for (let i = 0; i < branchesData.length; i++) {
                 const branch = branchesData[i];
+
+                if (branch.branch_latitude && branch.branch_longitude) {
+                    addBranchMarker(branch, {
+                        lat: Number(branch.branch_latitude),
+                        lng: Number(branch.branch_longitude)
+                    });
+                    continue;
+                }
                 
                 // Build address for geocoding using region, province, city, barangay
                 const addressParts = [];
+                if (branch.street_address) addressParts.push(branch.street_address);
                 if (branch.barangay_name) addressParts.push(branch.barangay_name);
                 if (branch.city_name) addressParts.push(branch.city_name);
                 if (branch.province_name) addressParts.push(branch.province_name);
@@ -1404,7 +2716,7 @@ $stats = getBranchStats();
                 // Delay requests to avoid rate limiting
                 await new Promise(resolve => setTimeout(resolve, 800));
                 
-                const coords = await geocodeAddress(fullAddress);
+                const coords = await geocodeAddressFull(fullAddress);
                 if (coords) {
                     addBranchMarker(branch, coords);
                 } else {
@@ -1439,7 +2751,6 @@ $stats = getBranchStats();
                     <h4 style="font-weight: 600; font-size: 14px; margin: 0 0 6px 0; color: #1c1e21;">${escapeHtml(branch.branch_name)}</h4>
                     <p style="font-size: 12px; color: #606770; margin: 4px 0;"><strong>Manager:</strong> ${escapeHtml(branch.manager_name)}</p>
                     <p style="font-size: 12px; color: #606770; margin: 4px 0;"><strong>Contact:</strong> ${escapeHtml(branch.contact_number)}</p>
-                    <p style="font-size: 12px; color: #606770; margin: 4px 0;"><strong>Email:</strong> ${escapeHtml(branch.email)}</p>
                     <p style="font-size: 12px; color: #606770; margin: 4px 0;"><strong>Location:</strong> ${escapeHtml(branch.city_name + ', ' + branch.province_name)}</p>
                     <span style="display: inline-block; padding: 4px 8px; border-radius: 12px; font-size: 11px; font-weight: 600; background-color: ${statusInfo.color}; color: white; margin-top: 6px;">${branch.status.charAt(0).toUpperCase() + branch.status.slice(1)}</span>
                 </div>

@@ -14,6 +14,24 @@ function tableExists($conn, $table) {
     return $result && $result->num_rows > 0;
 }
 
+function getTimeAgo($datetime) {
+    $time = strtotime($datetime);
+    $now = time();
+    $diff = $now - $time;
+    
+    if ($diff < 60) {
+        return 'just now';
+    } elseif ($diff < 3600) {
+        return floor($diff / 60) . ' minutes ago';
+    } elseif ($diff < 86400) {
+        return floor($diff / 3600) . ' hours ago';
+    } elseif ($diff < 604800) {
+        return floor($diff / 86400) . ' days ago';
+    } else {
+        return date('M j, Y', $time);
+    }
+}
+
 // Get branches from database
 $branches = ['all' => 'All Branches'];
 if (tableExists($conn, 'branches')) {
@@ -86,14 +104,15 @@ if (tableExists($conn, 'products')) {
     }
 }
 
-// Expense data for charts
+// Expense data for charts (from branch_expenses table)
 $expenseCategories = [];
 $categoryTotals = [];
 $monthlyData = array_fill(0, 12, 0);
+$recentExpenses = [];
 
-if (tableExists($conn, 'expenses')) {
+if (tableExists($conn, 'branch_expenses')) {
     // Get expense categories
-    $result = $conn->query("SELECT DISTINCT category FROM expenses ORDER BY category");
+    $result = $conn->query("SELECT DISTINCT category FROM branch_expenses ORDER BY category");
     if ($result) {
         while ($row = $result->fetch_assoc()) {
             $catKey = $row['category'];
@@ -102,7 +121,7 @@ if (tableExists($conn, 'expenses')) {
     }
     
     // Get totals by category for current month
-    $sql = "SELECT category, SUM(amount) as total FROM expenses WHERE MONTH(expense_date) = MONTH(CURDATE()) AND YEAR(expense_date) = YEAR(CURDATE()) GROUP BY category";
+    $sql = "SELECT category, SUM(amount) as total FROM branch_expenses WHERE MONTH(expense_date) = MONTH(CURDATE()) AND YEAR(expense_date) = YEAR(CURDATE()) GROUP BY category";
     $result = $conn->query($sql);
     if ($result) {
         while ($row = $result->fetch_assoc()) {
@@ -111,12 +130,153 @@ if (tableExists($conn, 'expenses')) {
     }
     
     // Get monthly trend for current year
-    $sql = "SELECT MONTH(expense_date) as month, SUM(amount) as total FROM expenses WHERE YEAR(expense_date) = YEAR(CURDATE()) GROUP BY MONTH(expense_date) ORDER BY month";
+    $sql = "SELECT MONTH(expense_date) as month, SUM(amount) as total FROM branch_expenses WHERE YEAR(expense_date) = YEAR(CURDATE()) GROUP BY MONTH(expense_date) ORDER BY month";
     $result = $conn->query($sql);
     if ($result) {
         while ($row = $result->fetch_assoc()) {
             $monthlyData[$row['month'] - 1] = $row['total'];
         }
+    }
+    
+    // Get recent expenses
+    $expenseSql = "SELECT be.*, b.branch_name 
+                   FROM branch_expenses be 
+                   LEFT JOIN branches b ON be.branch_id = b.id 
+                   ORDER BY be.created_at DESC LIMIT 10";
+    $expenseResult = $conn->query($expenseSql);
+    if ($expenseResult) {
+        while ($row = $expenseResult->fetch_assoc()) {
+            $recentExpenses[] = $row;
+        }
+    }
+}
+
+// Get recent activity data
+$recentActivity = [];
+if (tableExists($conn, 'stock_movements')) {
+    $sql = "SELECT sm.*, 
+                   COALESCE(b.branch_name, 'Unknown Branch') as source_branch, 
+                   COALESCE(b2.branch_name, 'Unknown Branch') as dest_branch, 
+                   COALESCE(p.name, 'Unknown Product') as product_name
+            FROM stock_movements sm
+            LEFT JOIN branches b ON sm.source_branch_id = b.id
+            LEFT JOIN branches b2 ON sm.destination_branch_id = b2.id
+            LEFT JOIN products p ON sm.product_id = p.id
+            ORDER BY sm.created_at DESC LIMIT 5";
+    $result = $conn->query($sql);
+    if ($result) {
+        while ($row = $result->fetch_assoc()) {
+            // Skip if this is a transfer with no valid branch information
+            if ($row['action_type'] === 'Transfer' && 
+                ($row['source_branch'] === 'Unknown Branch' && $row['dest_branch'] === 'Unknown Branch')) {
+                continue;
+            }
+            
+            $recentActivity[] = [
+                'type' => 'stock_movement',
+                'action_type' => $row['action_type'],
+                'product_name' => $row['product_name'],
+                'source_branch' => $row['source_branch'],
+                'dest_branch' => $row['dest_branch'],
+                'quantity' => $row['quantity'],
+                'created_at' => $row['created_at'],
+                'user_name' => $row['user_name']
+            ];
+        }
+    }
+}
+
+// Get recent transactions for activity
+if (tableExists($conn, 'transactions')) {
+    $sql = "SELECT t.*, COALESCE(b.branch_name, 'Unknown Branch') as branch_name FROM transactions t
+            LEFT JOIN branches b ON t.branch_id = b.id
+            ORDER BY t.created_at DESC LIMIT 3";
+    $result = $conn->query($sql);
+    if ($result) {
+        while ($row = $result->fetch_assoc()) {
+            $recentActivity[] = [
+                'type' => 'transaction',
+                'id' => $row['id'],
+                'total_amount' => $row['total_amount'],
+                'payment_type' => $row['payment_type'],
+                'branch_name' => $row['branch_name'],
+                'created_at' => $row['created_at'],
+                'customer_name' => $row['customer_name'] ?? 'Walk-in Customer'
+            ];
+        }
+    }
+}
+
+// Get recent user registrations
+if (tableExists($conn, 'users')) {
+    $sql = "SELECT * FROM users 
+            WHERE created_at >= DATE_SUB(NOW(), INTERVAL 24 HOUR)
+            ORDER BY created_at DESC LIMIT 3";
+    $result = $conn->query($sql);
+    if ($result) {
+        while ($row = $result->fetch_assoc()) {
+            $recentActivity[] = [
+                'type' => 'user_registration',
+                'user_name' => $row['first_name'] . ' ' . $row['last_name'],
+                'email' => $row['email'],
+                'role' => $row['role'],
+                'created_at' => $row['created_at']
+            ];
+        }
+    }
+}
+
+// Sort recent activity by date
+usort($recentActivity, function($a, $b) {
+    return strtotime($b['created_at']) - strtotime($a['created_at']);
+});
+
+// Get quick summary data
+$topBranch = ['name' => 'N/A', 'revenue' => 0];
+if (tableExists($conn, 'transactions')) {
+    $sql = "SELECT b.branch_name, COALESCE(SUM(t.total_amount), 0) as total_revenue
+            FROM transactions t
+            LEFT JOIN branches b ON t.branch_id = b.id
+            WHERE MONTH(t.created_at) = MONTH(CURDATE()) AND YEAR(t.created_at) = YEAR(CURDATE())
+            GROUP BY b.id, b.branch_name
+            ORDER BY total_revenue DESC LIMIT 1";
+    $result = $conn->query($sql);
+    if ($result && $row = $result->fetch_assoc()) {
+        $topBranch = [
+            'name' => $row['branch_name'] ?: 'Unknown',
+            'revenue' => $row['total_revenue']
+        ];
+    }
+}
+
+// Get low stock products for quick summary
+$lowStockProduct = ['name' => 'N/A', 'quantity' => 0];
+if (tableExists($conn, 'inventory_items')) {
+    $sql = "SELECT p.name, ii.quantity 
+            FROM inventory_items ii
+            JOIN products p ON ii.product_id = p.id
+            WHERE ii.quantity <= 10
+            ORDER BY ii.quantity ASC LIMIT 1";
+    $result = $conn->query($sql);
+    if ($result && $row = $result->fetch_assoc()) {
+        $lowStockProduct = [
+            'name' => $row['name'],
+            'quantity' => $row['quantity']
+        ];
+    }
+}
+
+// Get new customers count this week
+$newCustomersCount = 0;
+if (tableExists($conn, 'transactions')) {
+    $sql = "SELECT COUNT(DISTINCT t.customer_id) as count
+            FROM transactions t
+            WHERE t.customer_id IS NOT NULL 
+            AND t.customer_id > 0
+            AND t.created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)";
+    $result = $conn->query($sql);
+    if ($result && $row = $result->fetch_assoc()) {
+        $newCustomersCount = $row['count'];
     }
 }
 
@@ -195,26 +355,15 @@ $conn->close();
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path>
                         </svg>
                     </button>
-                    
-                    <button class="sm:hidden p-2 rounded-lg hover:bg-gray-100 flex-shrink-0">
-                        <svg class="w-6 h-6 text-gray-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path>
-                        </svg>
-                    </button>
+                    <h1 class="text-xl font-bold text-gray-800">Dashboard</h1>
                 </div>
                 <div class="flex items-center space-x-2 lg:space-x-4 flex-shrink-0">
-                    <button class="p-2 rounded-lg hover:bg-gray-100 relative" title="Notifications">
-                        <svg class="w-6 h-6 text-gray-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"></path>
-                        </svg>
-                        <span class="absolute top-1 right-1 w-2.5 h-2.5 bg-red-500 rounded-full border-2 border-white"></span>
-                    </button>
                     <div class="relative">
                         <button onclick="toggleUserMenu()" class="flex items-center space-x-2 lg:space-x-3 p-2 rounded-lg hover:bg-gray-100 transition-colors">
                             <div class="w-9 h-9 lg:w-10 lg:h-10 bg-primary rounded-full flex items-center justify-center text-white font-semibold text-sm lg:text-base flex-shrink-0">
-                                A
+                                <?php echo strtoupper(substr($_SESSION['user_name'] ?? 'U', 0, 1)); ?>
                             </div>
-                            <span class="text-sm font-medium text-gray-700 hidden lg:block">Admin</span>
+                            <span class="text-sm font-medium text-gray-700 hidden lg:block"><?php echo $_SESSION['user_name'] ?? 'User'; ?></span>
                             <svg class="w-4 h-4 text-gray-500 hidden lg:block" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path>
                             </svg>
@@ -423,75 +572,147 @@ $conn->close();
                 </div>
 
                 <!-- Recent Activity & Quick Summary -->
-                <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                <div class="grid grid-cols-1 lg:grid-cols-4 gap-6">
                     <!-- Recent Activity -->
                     <div class="lg:col-span-2 bg-white rounded-2xl p-6 shadow-sm fade-in fade-in-delay-3">
                         <h3 class="text-lg font-semibold text-gray-800 mb-4">Recent Activity</h3>
                         <div class="space-y-4">
-                            <div class="flex items-center p-3 bg-gray-50 rounded-xl hover:bg-gray-100 transition-colors">
-                                <div class="w-10 h-10 bg-green-100 rounded-lg flex items-center justify-center mr-4">
-                                    <svg class="w-5 h-5 text-green-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"></path>
+                            <?php if (!empty($recentActivity)): ?>
+                                <?php 
+                                $activityCount = 0;
+                                foreach ($recentActivity as $activity): 
+                                    if ($activityCount >= 5) break; // Show max 5 activities
+                                    $timeAgo = getTimeAgo($activity['created_at']);
+                                ?>
+                                    <?php if ($activity['type'] === 'transaction'): ?>
+                                        <div class="flex items-center p-3 bg-gray-50 rounded-xl hover:bg-gray-100 transition-colors">
+                                            <div class="w-10 h-10 bg-green-100 rounded-lg flex items-center justify-center mr-4">
+                                                <svg class="w-5 h-5 text-green-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"></path>
+                                                </svg>
+                                            </div>
+                                            <div class="flex-1">
+                                                <p class="text-sm font-medium text-gray-800">POS Transaction #<?php echo $activity['id']; ?> completed</p>
+                                                <p class="text-xs text-gray-500"><?php echo htmlspecialchars($activity['branch_name'] ?: 'Unknown Branch'); ?> • ₱<?php echo number_format($activity['total_amount'], 2); ?> • <?php echo $timeAgo; ?></p>
+                                            </div>
+                                        </div>
+                                    <?php elseif ($activity['type'] === 'stock_movement'): ?>
+                                        <div class="flex items-center p-3 bg-gray-50 rounded-xl hover:bg-gray-100 transition-colors">
+                                            <div class="w-10 h-10 bg-blue-100 rounded-lg flex items-center justify-center mr-4">
+                                                <svg class="w-5 h-5 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"></path>
+                                                </svg>
+                                            </div>
+                                            <div class="flex-1">
+                                                <p class="text-sm font-medium text-gray-800">
+                                                    <?php 
+                                                    echo ucfirst($activity['action_type']) . ': ' . 
+                                                         htmlspecialchars($activity['product_name'] ?: 'Product') . 
+                                                         ' (' . $activity['quantity'] . ' units)';
+                                                    ?>
+                                                </p>
+                                                <p class="text-xs text-gray-500">
+                                                    <?php 
+                                                    if ($activity['source_branch'] && $activity['dest_branch']) {
+                                                        echo htmlspecialchars($activity['source_branch']) . ' → ' . htmlspecialchars($activity['dest_branch']);
+                                                    } else {
+                                                        echo htmlspecialchars($activity['source_branch'] ?: 'Unknown Branch');
+                                                    }
+                                                    ?> • <?php echo $timeAgo; ?>
+                                                </p>
+                                            </div>
+                                        </div>
+                                    <?php elseif ($activity['type'] === 'user_registration'): ?>
+                                        <div class="flex items-center p-3 bg-gray-50 rounded-xl hover:bg-gray-100 transition-colors">
+                                            <div class="w-10 h-10 bg-orange-100 rounded-lg flex items-center justify-center mr-4">
+                                                <svg class="w-5 h-5 text-orange-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"></path>
+                                                </svg>
+                                            </div>
+                                            <div class="flex-1">
+                                                <p class="text-sm font-medium text-gray-800">New <?php echo htmlspecialchars($activity['role']); ?> registered</p>
+                                                <p class="text-xs text-gray-500"><?php echo htmlspecialchars($activity['user_name']); ?> • <?php echo $timeAgo; ?></p>
+                                            </div>
+                                        </div>
+                                    <?php endif; ?>
+                                    <?php $activityCount++; ?>
+                                <?php endforeach; ?>
+                            <?php else: ?>
+                                <div class="text-center py-8 text-gray-500">
+                                    <svg class="w-12 h-12 mx-auto mb-3 text-gray-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"></path>
                                     </svg>
+                                    <p class="text-sm">No recent activity</p>
                                 </div>
-                                <div class="flex-1">
-                                    <p class="text-sm font-medium text-gray-800">POS Transaction #1234 completed</p>
-                                    <p class="text-xs text-gray-500">Main Branch • 2 minutes ago</p>
-                                </div>
-                            </div>
-                            <div class="flex items-center p-3 bg-gray-50 rounded-xl hover:bg-gray-100 transition-colors">
-                                <div class="w-10 h-10 bg-blue-100 rounded-lg flex items-center justify-center mr-4">
-                                    <svg class="w-5 h-5 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"></path>
+                            <?php endif; ?>
+                        </div>
+                    </div>
+
+                    <!-- Recent Expenses -->
+                    <div class="bg-white rounded-2xl p-6 shadow-sm fade-in fade-in-delay-3">
+                        <h3 class="text-lg font-semibold text-gray-800 mb-4">Recent Expenses</h3>
+                        <div class="space-y-3">
+                            <?php if (!empty($recentExpenses)): ?>
+                                <?php foreach ($recentExpenses as $expense): 
+                                    $expenseTimeAgo = getTimeAgo($expense['created_at']);
+                                    $statusClass = '';
+                                    if ($expense['status'] === 'approved') {
+                                        $statusClass = 'bg-green-100 text-green-800';
+                                    } elseif ($expense['status'] === 'rejected') {
+                                        $statusClass = 'bg-red-100 text-red-800';
+                                    } else {
+                                        $statusClass = 'bg-yellow-100 text-yellow-800';
+                                    }
+                                ?>
+                                    <div class="p-3 bg-gray-50 rounded-xl">
+                                        <div class="flex items-center justify-between">
+                                            <p class="text-sm font-medium text-gray-800"><?php echo htmlspecialchars($expense['expense_id'] ?? 'N/A'); ?></p>
+                                            <span class="text-xs px-2 py-1 rounded-full <?php echo $statusClass; ?>"><?php echo ucfirst($expense['status']); ?></span>
+                                        </div>
+                                        <p class="text-xs text-gray-500 mt-1"><?php echo htmlspecialchars($expense['category']); ?></p>
+                                        <div class="flex items-center justify-between mt-2">
+                                            <p class="text-sm font-bold text-gray-800">₱<?php echo number_format($expense['amount'], 2); ?></p>
+                                            <p class="text-xs text-gray-500"><?php echo htmlspecialchars($expense['branch_name'] ?? 'Unknown'); ?></p>
+                                        </div>
+                                        <p class="text-xs text-gray-400 mt-1"><?php echo $expenseTimeAgo; ?></p>
+                                    </div>
+                                <?php endforeach; ?>
+                            <?php else: ?>
+                                <div class="text-center py-8 text-gray-500">
+                                    <svg class="w-12 h-12 mx-auto mb-3 text-gray-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 14l6-6m-5.5.5h.01m4.99 5h.01M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16l3.5-2 3.5 2 3.5-2 3.5 2z"></path>
                                     </svg>
+                                    <p class="text-sm">No recent expenses</p>
                                 </div>
-                                <div class="flex-1">
-                                    <p class="text-sm font-medium text-gray-800">Inventory transfer: 50 cylinders</p>
-                                    <p class="text-xs text-gray-500">Branch A → Branch B • 15 minutes ago</p>
-                                </div>
-                            </div>
-                            <div class="flex items-center p-3 bg-gray-50 rounded-xl hover:bg-gray-100 transition-colors">
-                                <div class="w-10 h-10 bg-purple-100 rounded-lg flex items-center justify-center mr-4">
-                                    <svg class="w-5 h-5 text-purple-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"></path>
-                                    </svg>
-                                </div>
-                                <div class="flex-1">
-                                    <p class="text-sm font-medium text-gray-800">New order #5678 received</p>
-                                    <p class="text-xs text-gray-500">Customer: Juan Dela Cruz • 30 minutes ago</p>
-                                </div>
-                            </div>
-                            <div class="flex items-center p-3 bg-gray-50 rounded-xl hover:bg-gray-100 transition-colors">
-                                <div class="w-10 h-10 bg-orange-100 rounded-lg flex items-center justify-center mr-4">
-                                    <svg class="w-5 h-5 text-orange-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"></path>
-                                    </svg>
-                                </div>
-                                <div class="flex-1">
-                                    <p class="text-sm font-medium text-gray-800">New employee registered</p>
-                                    <p class="text-xs text-gray-500">Maria Santos • 1 hour ago</p>
-                                </div>
-                            </div>
+                            <?php endif; ?>
                         </div>
                     </div>
 
                     <!-- Quick Summary -->
-                    <div class="bg-white rounded-2xl p-6 shadow-sm fade-in fade-in-delay-3">
+                    <div class="bg-white rounded-2xl p-6 shadow-sm fade-in fade-in-delay-3 lg:col-span-1">
                         <h3 class="text-lg font-semibold text-gray-800 mb-4">Quick Summary</h3>
                         <div class="space-y-4">
                             <div class="p-4 bg-gradient-to-r from-blue-50 to-blue-100 rounded-xl">
                                 <p class="text-xs text-gray-600 font-medium">Top Performing Branch</p>
-                                <p class="text-lg font-bold text-gray-800 mt-1">Main Branch</p>
-                                <p class="text-xs text-primary mt-1">₱125,000 this month</p>
+                                <p class="text-lg font-bold text-gray-800 mt-1"><?php echo htmlspecialchars($topBranch['name']); ?></p>
+                                <p class="text-xs text-primary mt-1">₱<?php echo number_format($topBranch['revenue'], 2); ?> this month</p>
                             </div>
                             <div class="p-4 bg-gradient-to-r from-yellow-50 to-yellow-100 rounded-xl">
                                 <p class="text-xs text-gray-600 font-medium">Low Stock Alert</p>
-                                <p class="text-lg font-bold text-gray-800 mt-1">11kg Cylinders</p>
-                                <p class="text-xs text-yellow-600 mt-1">Below 20 units</p>
+                                <p class="text-lg font-bold text-gray-800 mt-1"><?php echo htmlspecialchars($lowStockProduct['name']); ?></p>
+                                <p class="text-xs text-yellow-600 mt-1">
+                                    <?php 
+                                    if ($lowStockProduct['quantity'] > 0) {
+                                        echo $lowStockProduct['quantity'] . ' units remaining';
+                                    } else {
+                                        echo 'Out of stock';
+                                    }
+                                    ?>
+                                </p>
                             </div>
                             <div class="p-4 bg-gradient-to-r from-green-50 to-green-100 rounded-xl">
                                 <p class="text-xs text-gray-600 font-medium">Recent Customers</p>
-                                <p class="text-lg font-bold text-gray-800 mt-1">+15 new</p>
+                                <p class="text-lg font-bold text-gray-800 mt-1">+<?php echo $newCustomersCount; ?> new</p>
                                 <p class="text-xs text-green-600 mt-1">This week</p>
                             </div>
                         </div>

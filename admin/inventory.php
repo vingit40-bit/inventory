@@ -12,6 +12,7 @@ if (!isset($_SESSION['logged_in']) || $_SESSION['logged_in'] !== true) {
 
 // Database connection
 require_once '../config/connect.php';
+require_once '../config/auth.php';
 
 // User role for admin approval
 $userRole = $_SESSION['user_role'] ?? 'staff';
@@ -27,6 +28,93 @@ function respondJson($success, $message, $extra = []) {
         'message' => $message,
     ], $extra));
     exit();
+}
+
+function normalizeProductCategoryKey($category) {
+    $value = strtolower(trim((string) $category));
+    $value = str_replace(['&', '-'], ['and', '_'], $value);
+    $value = preg_replace('/[^a-z0-9]+/', '_', $value);
+    $value = trim((string) $value, '_');
+
+    if (strpos($value, 'cylinder') !== false || strpos($value, 'empty') !== false) {
+        return 'cylinder_tanks';
+    }
+    if (strpos($value, 'refill') !== false || strpos($value, 'filled') !== false) {
+        return 'lpg_refill_only';
+    }
+    if (strpos($value, 'accessor') !== false) {
+        return 'accessories';
+    }
+
+    return $value !== '' ? $value : 'uncategorized';
+}
+
+function normalizeBrandKey($brand) {
+    $value = strtolower(trim((string) $brand));
+    $value = str_replace(['&', '-', ' '], '', $value);
+
+    if (strpos($value, 'tin') !== false && strpos($value, 'mig') !== false) {
+        return 'tinmig';
+    }
+    if (strpos($value, 'gasul') !== false || strpos($value, 'petron') !== false) {
+        return 'gasul';
+    }
+
+    return $value;
+}
+
+function annotateProductPairStatus(array $products): array {
+    $normalizedProducts = [];
+    foreach ($products as $index => $product) {
+        $categoryKey = normalizeProductCategoryKey($product['category'] ?? '');
+        $brandKey = normalizeBrandKey($product['brand'] ?? '');
+        $size = trim((string) ($product['size'] ?? ''));
+        $variantType = trim((string) ($product['variant_type'] ?? ''));
+
+        $normalizedProducts[$index] = [
+            'categoryKey' => $categoryKey,
+            'brandKey' => $brandKey,
+            'size' => $size,
+            'variantType' => $variantType,
+        ];
+    }
+
+    foreach ($products as $index => &$product) {
+        $categoryKey = $normalizedProducts[$index]['categoryKey'];
+        $product['pair_warning'] = '';
+        $product['pair_ok'] = true;
+
+        if (!in_array($categoryKey, ['lpg_refill_only', 'cylinder_tanks'], true)) {
+            continue;
+        }
+
+        $targetCategory = $categoryKey === 'lpg_refill_only' ? 'cylinder_tanks' : 'lpg_refill_only';
+        $hasMatch = false;
+
+        foreach ($normalizedProducts as $candidateIndex => $candidate) {
+            if ($candidateIndex === $index) {
+                continue;
+            }
+            if ($candidate['categoryKey'] !== $targetCategory) {
+                continue;
+            }
+            if ($candidate['size'] !== $normalizedProducts[$index]['size']) {
+                continue;
+            }
+            if ($candidate['variantType'] !== $normalizedProducts[$index]['variantType']) {
+                continue;
+            }
+            if ($candidate['brandKey'] !== $normalizedProducts[$index]['brandKey']) {
+                continue;
+            }
+
+            $hasMatch = true;
+            break;
+        }
+    }
+    unset($product);
+
+    return $products;
 }
 
 function ensureProductImageColumn($conn) {
@@ -84,6 +172,50 @@ function ensureProductBrandSizeColumns($conn) {
     $sizeResult = $conn->query("SHOW COLUMNS FROM products LIKE 'size'");
     if (!$sizeResult || $sizeResult->num_rows === 0) {
         if ($conn->query("ALTER TABLE products ADD COLUMN size VARCHAR(20) DEFAULT 'N/A' AFTER brand") !== true) {
+            return false;
+        }
+    }
+
+    // Check and add variant_type column
+    $variantResult = $conn->query("SHOW COLUMNS FROM products LIKE 'variant_type'");
+    if (!$variantResult || $variantResult->num_rows === 0) {
+        if ($conn->query("ALTER TABLE products ADD COLUMN variant_type VARCHAR(50) DEFAULT 'Pull-Valve' AFTER size") !== true) {
+            return false;
+        }
+    }
+
+    // Drop type column if it exists
+    $typeResult = $conn->query("SHOW COLUMNS FROM products LIKE 'type'");
+    if ($typeResult && $typeResult->num_rows > 0) {
+        if ($conn->query("ALTER TABLE products DROP COLUMN type") !== true) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+function ensureProductRefillPriceColumns($conn) {
+    static $checked = false;
+
+    if ($checked) {
+        return true;
+    }
+
+    $checked = true;
+
+    // Check and add refill_price column
+    $refillPriceResult = $conn->query("SHOW COLUMNS FROM products LIKE 'refill_price'");
+    if (!$refillPriceResult || $refillPriceResult->num_rows === 0) {
+        if ($conn->query("ALTER TABLE products ADD COLUMN refill_price DECIMAL(10,2) NOT NULL DEFAULT 0.00 AFTER price") !== true) {
+            return false;
+        }
+    }
+
+    // Check and add tank_refill_price column
+    $tankRefillPriceResult = $conn->query("SHOW COLUMNS FROM products LIKE 'tank_refill_price'");
+    if (!$tankRefillPriceResult || $tankRefillPriceResult->num_rows === 0) {
+        if ($conn->query("ALTER TABLE products ADD COLUMN tank_refill_price DECIMAL(10,2) NOT NULL DEFAULT 0.00 AFTER refill_price") !== true) {
             return false;
         }
     }
@@ -172,20 +304,28 @@ function ensureProductInventoryInitialized($conn, $productId, $totalStock, $defa
     }
 
     $checkStmt = $conn->prepare("SELECT COUNT(*) AS item_count, COALESCE(SUM(quantity), 0) AS total_quantity FROM inventory_items WHERE product_id = ?");
-    $checkStmt->bind_param('i', $productId);
-    $checkStmt->execute();
-    $result = $checkStmt->get_result();
-    $row = $result ? $result->fetch_assoc() : null;
-    $checkStmt->close();
+    if ($checkStmt) {
+        $checkStmt->bind_param('i', $productId);
+        $checkStmt->execute();
+        $result = $checkStmt->get_result();
+        $row = $result ? $result->fetch_assoc() : null;
+        $checkStmt->close();
+    } else {
+        return false;
+    }
 
     if (($row['item_count'] ?? 0) > 0) {
         return true;
     }
 
     $insertStmt = $conn->prepare("INSERT INTO inventory_items (product_id, branch_id, quantity) VALUES (?, ?, ?)");
-    $insertStmt->bind_param('iii', $productId, $defaultBranchId, $totalStock);
-    $success = $insertStmt->execute();
-    $insertStmt->close();
+    if ($insertStmt) {
+        $insertStmt->bind_param('iii', $productId, $defaultBranchId, $totalStock);
+        $success = $insertStmt->execute();
+        $insertStmt->close();
+    } else {
+        return false;
+    }
 
     return $success;
 }
@@ -232,19 +372,27 @@ function syncUserBranchStockToProduct($conn, $productId, $userBranchId) {
 
     // Get user's branch stock quantity
     $branchStmt = $conn->prepare("SELECT COALESCE(quantity, 0) AS branch_quantity FROM inventory_items WHERE product_id = ? AND branch_id = ?");
-    $branchStmt->bind_param('ii', $productId, $userBranchId);
-    $branchStmt->execute();
-    $branchResult = $branchStmt->get_result();
-    $branchRow = $branchResult ? $branchResult->fetch_assoc() : null;
-    $branchStmt->close();
+    if ($branchStmt) {
+        $branchStmt->bind_param('ii', $productId, $userBranchId);
+        $branchStmt->execute();
+        $branchResult = $branchStmt->get_result();
+        $branchRow = $branchResult ? $branchResult->fetch_assoc() : null;
+        $branchStmt->close();
+    } else {
+        return false;
+    }
 
     $branchQuantity = (int) ($branchRow['branch_quantity'] ?? 0);
 
     // Update products.stock_quantity to match user's branch stock
     $updateStmt = $conn->prepare("UPDATE products SET stock_quantity = ? WHERE id = ?");
-    $updateStmt->bind_param('ii', $branchQuantity, $productId);
-    $success = $updateStmt->execute();
-    $updateStmt->close();
+    if ($updateStmt) {
+        $updateStmt->bind_param('ii', $branchQuantity, $productId);
+        $success = $updateStmt->execute();
+        $updateStmt->close();
+    } else {
+        return false;
+    }
 
     return $success;
 }
@@ -334,7 +482,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $action = $_POST['action'] ?? '';
 
     if ($action === 'add_product') {
-        if (!ensureProductImageColumn($conn) || !ensureProductStockQuantityColumn($conn) || !ensureProductBrandSizeColumns($conn) || !ensureInventoryTables($conn)) {
+        if (!ensureProductImageColumn($conn) || !ensureProductStockQuantityColumn($conn) || !ensureProductBrandSizeColumns($conn) || !ensureProductRefillPriceColumns($conn) || !ensureInventoryTables($conn)) {
             respondJson(false, 'Unable to prepare product fields: ' . $conn->error);
         }
 
@@ -342,13 +490,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $category = trim($_POST['category'] ?? '');
         $brand = trim($_POST['brand'] ?? '');
         $size = trim($_POST['size'] ?? '');
-        $type = trim($_POST['type'] ?? '');
+        $variantType = trim($_POST['variant_type'] ?? '');
         $price = trim($_POST['price'] ?? '');
-        $stockQuantity = trim($_POST['stock_quantity'] ?? '');
-        $minStock = trim($_POST['min_stock'] ?? '');
+        $refillPrice = trim($_POST['refill_price'] ?? '0');
+        $tankRefillPrice = trim($_POST['tank_refill_price'] ?? '0');
+        $stockQuantity = trim($_POST['stock_quantity'] ?? '0');
         $description = trim($_POST['description'] ?? '');
 
-        if ($name === '' || $category === '' || $brand === '' || $size === '' || $price === '' || $stockQuantity === '' || $minStock === '') {
+        // Required fields: name, category, price always; brand and size only for non-accessories
+        $isAccessory = (stripos($category, 'accessor') !== false);
+        if ($name === '' || $category === '' || $price === '' || (!$isAccessory && ($brand === '' || $size === ''))) {
             respondJson(false, 'Please fill in all required fields.');
         }
 
@@ -358,10 +509,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         if (!is_numeric($stockQuantity) || (int) $stockQuantity < 0) {
             respondJson(false, 'Stock quantity cannot be negative.');
-        }
-
-        if (!is_numeric($minStock) || (int) $minStock < 0) {
-            respondJson(false, 'Minimum stock level cannot be negative.');
         }
 
         try {
@@ -370,17 +517,37 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             respondJson(false, $exception->getMessage());
         }
 
-        $stmt = $conn->prepare("
-            INSERT INTO products (name, category, brand, size, type, description, image, price, stock_quantity, min_stock)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ");
+        $conn->begin_transaction();
 
-        $priceValue = (float) $price;
-        $stockQuantityValue = (int) $stockQuantity;
-        $minStockValue = (int) $minStock;
-        $stmt->bind_param('sssssssiii', $name, $category, $brand, $size, $type, $description, $imagePath, $priceValue, $stockQuantityValue, $minStockValue);
+        try {
+            $stmt = $conn->prepare("
+                INSERT INTO products (
+                    name, category, brand, size, variant_type, description, image, price, refill_price, tank_refill_price, stock_quantity
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ");
+            $priceValue = (float) $price;
+            $refillPriceValue = (float) $refillPrice;
+            $tankRefillPriceValue = (float) $tankRefillPrice;
+            $stockQuantityValue = (int) $stockQuantity;
+            $stmt->bind_param(
+                'sssssssdddi',
+                $name,
+                $category,
+                $brand,
+                $size,
+                $variantType,
+                $description,
+                $imagePath,
+                $priceValue,
+                $refillPriceValue,
+                $tankRefillPriceValue,
+                $stockQuantityValue
+            );
 
-        if ($stmt->execute()) {
+            if (!$stmt->execute()) {
+                throw new RuntimeException('Failed to create product: ' . $stmt->error);
+            }
             $newProductId = $stmt->insert_id;
             $stmt->close();
 
@@ -389,16 +556,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ensureProductInventoryInitialized($conn, $newProductId, $stockQuantityValue, $primaryBranchId);
             }
 
-            respondJson(true, 'Product added successfully.');
-        }
+            $conn->commit();
 
-        $error = $stmt->error;
-        $stmt->close();
-        respondJson(false, 'Unable to add product: ' . $error);
+            respondJson(true, 'Product added successfully.', [
+                'product' => [
+                    'id' => $newProductId,
+                    'name' => $name,
+                    'price' => $priceValue,
+                    'category' => normalizeProductCategoryKey($category),
+                    'stock' => $stockQuantityValue,
+                    'image' => $imagePath ?: 'https://via.placeholder.com/150x150/3b82f6/ffffff?text=Product',
+                    'brand' => $brand,
+                    'size' => $size,
+                    'variant_type' => $variantType,
+                ],
+            ]);
+        } catch (Throwable $exception) {
+            $conn->rollback();
+            respondJson(false, $exception->getMessage());
+        }
     }
 
     if ($action === 'edit_product') {
-        if (!ensureProductImageColumn($conn) || !ensureProductStockQuantityColumn($conn) || !ensureProductBrandSizeColumns($conn) || !ensureInventoryTables($conn)) {
+        if (!ensureProductImageColumn($conn) || !ensureProductStockQuantityColumn($conn) || !ensureProductBrandSizeColumns($conn) || !ensureProductRefillPriceColumns($conn) || !ensureInventoryTables($conn)) {
             respondJson(false, 'Unable to prepare product fields: ' . $conn->error);
         }
 
@@ -407,12 +587,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $category = trim($_POST['category'] ?? '');
         $brand = trim($_POST['brand'] ?? '');
         $size = trim($_POST['size'] ?? '');
-        $type = trim($_POST['type'] ?? '');
+        $variantType = trim($_POST['variant_type'] ?? '');
         $price = trim($_POST['price'] ?? '');
-        $stockQuantity = trim($_POST['stock_quantity'] ?? '');
-        $minStock = trim($_POST['min_stock'] ?? '');
+        $refillPrice = trim($_POST['refill_price'] ?? '0');
+        $tankRefillPrice = trim($_POST['tank_refill_price'] ?? '0');
+        $stockQuantity = trim($_POST['stock_quantity'] ?? '0');
         $description = trim($_POST['description'] ?? '');
-        if ($productId <= 0 || $name === '' || $category === '' || $brand === '' || $size === '' || $price === '' || $stockQuantity === '' || $minStock === '') {
+        // Required fields: name, category, price always; brand and size only for non-accessories
+        $isAccessory = (stripos($category, 'accessor') !== false);
+        if ($productId <= 0 || $name === '' || $category === '' || $price === '' || (!$isAccessory && ($brand === '' || $size === ''))) {
             respondJson(false, 'Please fill in all required fields.');
         }
 
@@ -422,10 +605,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         if (!is_numeric($stockQuantity) || (int) $stockQuantity < 0) {
             respondJson(false, 'Stock quantity cannot be negative.');
-        }
-
-        if (!is_numeric($minStock) || (int) $minStock < 0) {
-            respondJson(false, 'Minimum stock level cannot be negative.');
         }
 
         $currentStmt = $conn->prepare("SELECT image FROM products WHERE id = ?");
@@ -456,14 +635,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         $stmt = $conn->prepare("
             UPDATE products
-            SET name = ?, category = ?, brand = ?, size = ?, type = ?, description = ?, image = ?, price = ?, stock_quantity = ?, min_stock = ?
+            SET name = ?, category = ?, brand = ?, size = ?, variant_type = ?, description = ?, image = ?, price = ?, refill_price = ?, tank_refill_price = ?, stock_quantity = ?
             WHERE id = ?
         ");
 
         $priceValue = (float) $price;
+        $refillPriceValue = (float) $refillPrice;
+        $tankRefillPriceValue = (float) $tankRefillPrice;
         $stockQuantityValue = (int) $stockQuantity;
-        $minStockValue = (int) $minStock;
-        $stmt->bind_param('sssssssiiii', $name, $category, $brand, $size, $type, $description, $imagePath, $priceValue, $stockQuantityValue, $minStockValue, $productId);
+        $stmt->bind_param('sssssssdddis', $name, $category, $brand, $size, $variantType, $description, $imagePath, $priceValue, $refillPriceValue, $tankRefillPriceValue, $stockQuantityValue, $productId);
 
         if ($stmt->execute()) {
             $stmt->close();
@@ -604,51 +784,64 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $destinationLockStmt->get_result();
             $destinationLockStmt->close();
 
-            $deductStmt = $conn->prepare("
-                UPDATE inventory_items
-                SET quantity = quantity - ?
-                WHERE product_id = ? AND branch_id = ?
-            ");
+            $prodStmt = $conn->prepare("SELECT id, name, category, brand, size, variant_type FROM products WHERE id = ?");
+            $prodStmt->bind_param('i', $productId);
+            $prodStmt->execute();
+            $selectedProduct = $prodStmt->get_result()->fetch_assoc();
+            $prodStmt->close();
+
+            if (!$selectedProduct) {
+                throw new RuntimeException('Selected product was not found.');
+            }
+
+            $categoryKey = normalizeProductCategoryKey($selectedProduct['category'] ?? '');
+
+            // Transfer rule aligned with POS workflow:
+            // Moving a filled refill item between branches only moves the selected filled stock.
+            // Empty cylinder quantities are not auto-adjusted during branch transfer.
+            // Cylinder products are transferred only when the admin explicitly transfers the cylinder product itself.
+
+            $deductStmt = $conn->prepare("UPDATE inventory_items SET quantity = quantity - ? WHERE product_id = ? AND branch_id = ?");
             $deductStmt->bind_param('iii', $quantity, $productId, $sourceBranchId);
             if (!$deductStmt->execute()) {
                 throw new RuntimeException('Unable to deduct source stock.');
             }
             $deductStmt->close();
 
-            $addStmt = $conn->prepare("
-                INSERT INTO inventory_items (product_id, branch_id, quantity)
-                VALUES (?, ?, ?)
-                ON DUPLICATE KEY UPDATE quantity = quantity + VALUES(quantity)
-            ");
+            $addStmt = $conn->prepare("INSERT INTO inventory_items (product_id, branch_id, quantity) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE quantity = quantity + VALUES(quantity)");
             $addStmt->bind_param('iii', $productId, $destinationBranchId, $quantity);
             if (!$addStmt->execute()) {
                 throw new RuntimeException('Unable to add destination stock.');
             }
             $addStmt->close();
 
+            $syncSourceStmt = $conn->prepare("UPDATE products SET stock_quantity = (SELECT quantity FROM inventory_items WHERE product_id = ? AND branch_id = ?) WHERE id = ?");
+            $syncSourceStmt->bind_param('iii', $productId, $sourceBranchId, $productId);
+            $syncSourceStmt->execute();
+            $syncSourceStmt->close();
+
+            $syncDestStmt = $conn->prepare("UPDATE products SET stock_quantity = (SELECT quantity FROM inventory_items WHERE product_id = ? AND branch_id = ?) WHERE id = ?");
+            $syncDestStmt->bind_param('iii', $productId, $destinationBranchId, $productId);
+            $syncDestStmt->execute();
+            $syncDestStmt->close();
 
             $movementType = 'Transfer';
             $userId = isset($_SESSION['user_id']) ? (int) $_SESSION['user_id'] : null;
             $userName = trim((string) ($_SESSION['user_name'] ?? ''));
-            $movementStmt = $conn->prepare("
-                INSERT INTO stock_movements (action_type, product_id, source_branch_id, destination_branch_id, quantity, remarks, user_id, user_name)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ");
-            $movementStmt->bind_param(
-                'siiiisis',
-                $movementType,
-                $productId,
-                $sourceBranchId,
-                $destinationBranchId,
-                $quantity,
-                $remarks,
-                $userId,
-                $userName
-            );
+            $workflowNote = $categoryKey === 'lpg_refill_only'
+                ? 'Workflow: filled refill transfer only; empty cylinder stock unchanged'
+                : ($categoryKey === 'cylinder_tanks'
+                    ? 'Workflow: cylinder transfer'
+                    : 'Workflow: standard transfer');
+            $movementRemarks = trim($remarks) !== '' ? $remarks . ' | ' . $workflowNote : $workflowNote;
+
+            $movementStmt = $conn->prepare("INSERT INTO stock_movements (action_type, product_id, source_branch_id, destination_branch_id, quantity, remarks, user_id, user_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+            $movementStmt->bind_param('siiiisis', $movementType, $productId, $sourceBranchId, $destinationBranchId, $quantity, $movementRemarks, $userId, $userName);
             if (!$movementStmt->execute()) {
                 throw new RuntimeException('Unable to save transfer history.');
             }
             $movementStmt->close();
+
 
             $conn->commit();
 
@@ -714,10 +907,10 @@ $productsQuery = "
         p.category,
         p.brand,
         p.size,
-        p.type,
+        p.variant_type,
         p.price,
         COALESCE(ii.quantity, 0) AS stockQuantity,
-        p.min_stock AS minStock,
+        /* p.min_stock removed: no longer stored in products */
         p.description,
         p.image,
         p.created_at,
@@ -728,16 +921,23 @@ $productsQuery = "
     LIMIT ? OFFSET ?
 ";
 $productsStmt = $conn->prepare($productsQuery);
-$productsStmt->bind_param('iii', $loggedInBranchId, $itemsPerPage, $offset);
-$productsStmt->execute();
-$productsResult = $productsStmt->get_result();
 $products = [];
-if ($productsResult) {
-    $products = $productsResult->fetch_all(MYSQLI_ASSOC);
+if ($productsStmt) {
+    $productsStmt->bind_param('iii', $loggedInBranchId, $itemsPerPage, $offset);
+    $productsStmt->execute();
+    $productsResult = $productsStmt->get_result();
+    if ($productsResult) {
+        $products = $productsResult->fetch_all(MYSQLI_ASSOC);
+    } else {
+        $errors[] = "Products query failed: " . $conn->error;
+    }
+    $productsStmt->close();
 } else {
-    $errors[] = "Products query failed: " . $conn->error;
+    $errors[] = "Products statement preparation failed: " . $conn->error;
 }
-$productsStmt->close();
+if (!empty($products)) {
+    $products = annotateProductPairStatus($products);
+}
 
 $primaryBranchId = getPrimaryBranchId($conn);
 if ($primaryBranchId > 0 && ensureInventoryTables($conn)) {
@@ -756,19 +956,23 @@ $transferProductsQuery = "
     ORDER BY p.name
 ";
 $transferProductsStmt = $conn->prepare($transferProductsQuery);
-$transferProductsStmt->bind_param('i', $loggedInBranchId);
-$transferProductsStmt->execute();
-$transferProductsResult = $transferProductsStmt->get_result();
 $transferProducts = [];
-if ($transferProductsResult) {
-    while ($row = $transferProductsResult->fetch_assoc()) {
-        $transferProducts[] = [
-            'id' => (int) $row['id'],
-            'name' => $row['name'],
-            'stock_quantity' => (int) ($row['stock_quantity'] ?? 0),
-        ];
+if ($transferProductsStmt) {
+    $transferProductsStmt->bind_param('i', $loggedInBranchId);
+    $transferProductsStmt->execute();
+    $transferProductsResult = $transferProductsStmt->get_result();
+    if ($transferProductsResult) {
+        while ($row = $transferProductsResult->fetch_assoc()) {
+            $transferProducts[] = [
+                'id' => (int) $row['id'],
+                'name' => $row['name'],
+                'stock_quantity' => (int) ($row['stock_quantity'] ?? 0),
+            ];
+        }
     }
     $transferProductsStmt->close();
+} else {
+    $errors[] = "Transfer products statement preparation failed: " . $conn->error;
 }
 
 if ($primaryBranchId > 0 && ensureInventoryTables($conn)) {
@@ -783,7 +987,7 @@ if ($primaryBranchId > 0 && ensureInventoryTables($conn)) {
 }
 
 $branchInventoryMap = [];
-$recentTransfers = [];
+$recentMovements = [];
 
 if (ensureInventoryTables($conn)) {
     $branchInventoryResult = $conn->query("
@@ -813,9 +1017,10 @@ if (ensureInventoryTables($conn)) {
         }
     }
 
-    $recentTransfersResult = $conn->query("
+    $recentMovementsResult = $conn->query("
         SELECT
             sm.id,
+            sm.action_type,
             p.name AS product_name,
             sm.quantity,
             sm.remarks,
@@ -827,13 +1032,12 @@ if (ensureInventoryTables($conn)) {
         INNER JOIN products p ON p.id = sm.product_id
         LEFT JOIN branches sb ON sb.id = sm.source_branch_id
         LEFT JOIN branches db ON db.id = sm.destination_branch_id
-        WHERE sm.action_type = 'Transfer'
         ORDER BY sm.created_at DESC
-        LIMIT 8
+        LIMIT 12
     ");
 
-    if ($recentTransfersResult) {
-        $recentTransfers = $recentTransfersResult->fetch_all(MYSQLI_ASSOC);
+    if ($recentMovementsResult) {
+        $recentMovements = $recentMovementsResult->fetch_all(MYSQLI_ASSOC);
     }
 }
 
@@ -856,12 +1060,18 @@ if ($catResult) {
     $stats['categories'] = $catResult->fetch_assoc()['count'];
 }
 
-// Total Value (price * min_stock as estimate)
-$valueResult = $conn->query("
-    SELECT SUM(price * min_stock) as total_value FROM products
-");
-if ($valueResult) {
-    $stats['total_value'] = $valueResult->fetch_assoc()['total_value'] ?? 0;
+// Total Value based on branch stock and product price
+$valueStmt = $conn->prepare("\n    SELECT SUM(p.price * COALESCE(ii.quantity, 0)) as total_value\n    FROM products p\n    LEFT JOIN inventory_items ii ON ii.product_id = p.id AND ii.branch_id = ?\n");
+if ($valueStmt) {
+    $valueStmt->bind_param('i', $loggedInBranchId);
+    $valueStmt->execute();
+    $valueResult = $valueStmt->get_result();
+    if ($valueResult) {
+        $stats['total_value'] = $valueResult->fetch_assoc()['total_value'] ?? 0;
+    }
+    $valueStmt->close();
+} else {
+    $stats['total_value'] = 0;
 }
 
 // Product Categories Summary
@@ -954,17 +1164,9 @@ if ($categoriesResult) {
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path>
                         </svg>
                     </button>
-                    <div class="flex items-center gap-2">
-                        <h2 class="text-xl font-bold text-gray-800">Product Management</h2>
-                    </div>
+                    <h1 class="text-xl font-bold text-gray-800">Inventory</h1>
                 </div>
                 <div class="flex items-center space-x-2 lg:space-x-4 flex-shrink-0">
-                    <button class="p-2 rounded-lg hover:bg-gray-100 relative" title="Notifications">
-                        <svg class="w-6 h-6 text-gray-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"></path>
-                        </svg>
-                        <span class="absolute top-1 right-1 w-2.5 h-2.5 bg-red-500 rounded-full border-2 border-white"></span>
-                    </button>
                     <div class="relative">
                         <button onclick="toggleUserMenu()" class="flex items-center space-x-2 lg:space-x-3 p-2 rounded-lg hover:bg-gray-100 transition-colors">
                             <div class="w-9 h-9 lg:w-10 lg:h-10 bg-primary rounded-full flex items-center justify-center text-white font-semibold text-sm lg:text-base flex-shrink-0">
@@ -1036,19 +1238,21 @@ if ($categoriesResult) {
         <div>
             <p class="text-xs text-gray-500 font-medium">Low Stocks</p>
             <p class="text-2xl font-bold text-gray-800 mt-1"><?php
-                // Fix: Count low stock based on user's branch inventory
+                $lowStockCount = 0;
                 $lowStockQuery = "
                     SELECT COUNT(*) as count 
                     FROM products p
                     INNER JOIN inventory_items ii ON ii.product_id = p.id AND ii.branch_id = ?
-                    WHERE ii.quantity < p.min_stock AND ii.quantity > 0
+                    WHERE ii.quantity > 0 AND ii.quantity < 5
                 ";
                 $lowStockStmt = $conn->prepare($lowStockQuery);
-                $lowStockStmt->bind_param('i', $loggedInBranchId);
-                $lowStockStmt->execute();
-                $lowStockResult = $lowStockStmt->get_result();
-                $lowStockCount = $lowStockResult ? $lowStockResult->fetch_assoc()['count'] : 0;
-                $lowStockStmt->close();
+                if ($lowStockStmt) {
+                    $lowStockStmt->bind_param('i', $loggedInBranchId);
+                    $lowStockStmt->execute();
+                    $lowStockResult = $lowStockStmt->get_result();
+                    $lowStockCount = $lowStockResult ? $lowStockResult->fetch_assoc()['count'] : 0;
+                    $lowStockStmt->close();
+                }
                 echo $lowStockCount;
             ?></p>
             <p class="text-xs text-red-500 mt-1">Need attention</p>
@@ -1066,8 +1270,21 @@ if ($categoriesResult) {
                             <div>
                                 <p class="text-xs text-gray-500 font-medium">Out of Stock</p>
                                 <p class="text-2xl font-bold text-gray-800 mt-1"><?php
-                                    $outOfStockResult = $conn->query("SELECT COUNT(*) as count FROM products WHERE stock_quantity = 0");
-                                    $outOfStockCount = $outOfStockResult ? $outOfStockResult->fetch_assoc()['count'] : 0;
+                                    $outOfStockCount = 0;
+                                    $outOfStockQuery = "
+                                        SELECT COUNT(*) as count
+                                        FROM products p
+                                        LEFT JOIN inventory_items ii ON ii.product_id = p.id AND ii.branch_id = ?
+                                        WHERE COALESCE(ii.quantity, 0) = 0
+                                    ";
+                                    $outOfStockStmt = $conn->prepare($outOfStockQuery);
+                                    if ($outOfStockStmt) {
+                                        $outOfStockStmt->bind_param('i', $loggedInBranchId);
+                                        $outOfStockStmt->execute();
+                                        $outOfStockResult = $outOfStockStmt->get_result();
+                                        $outOfStockCount = $outOfStockResult ? $outOfStockResult->fetch_assoc()['count'] : 0;
+                                        $outOfStockStmt->close();
+                                    }
                                     echo $outOfStockCount;
                                 ?></p>
                                 <p class="text-xs text-red-500 mt-1">Restock needed</p>
@@ -1083,12 +1300,12 @@ if ($categoriesResult) {
 
                 <!-- Top Controls -->
                 <div class="bg-white rounded-2xl p-6 shadow-sm mb-6 fade-in">
-                    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4">
+                    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
                         <div>
                             <label class="block text-sm font-medium text-gray-700 mb-2">Search Products</label>
                             <div class="relative">
-                                <input type="text" id="searchProducts" placeholder="Search by name..." class="w-full pl-10 pr-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30">
-                                <svg class="w-5 h-5 absolute left-3 top-2.5 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <input type="text" id="searchInput" placeholder="Search products..." class="w-full pl-10 pr-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30">
+                                <svg class="absolute left-3 top-3 w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path>
                                 </svg>
                             </div>
@@ -1097,17 +1314,16 @@ if ($categoriesResult) {
                             <label class="block text-sm font-medium text-gray-700 mb-2">Category</label>
                             <select id="categoryFilter" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30">
                                 <option value="">All Categories</option>
-                                <option value="LPG Refill">LPG Refill</option>
-                                <option value="Cylinder Tanks">Cylinder Tanks</option>
-                                <option value="Accessories">Accessories</option>
+                                <option value="cylinder tanks">Cylinder Tanks</option>
+                                <option value="accessories">LPG Accessories</option>
                             </select>
                         </div>
                         <div>
                             <label class="block text-sm font-medium text-gray-700 mb-2">Brand</label>
                             <select id="brandFilter" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30">
                                 <option value="">All Brands</option>
-                                <option value="Tin&Mig">Tin&Mig</option>
-                                <option value="Gasul">Gasul</option>
+                                <option value="tin&mig gas">Tin&Mig Gas</option>
+                                <option value="petron gasul">Petron Gasul</option>
                             </select>
                         </div>
                         <div>
@@ -1116,19 +1332,10 @@ if ($categoriesResult) {
                                 <option value="">All Sizes</option>
                                 <option value="2.7kg">2.7kg</option>
                                 <option value="5kg">5kg</option>
+                                <option value="7kg">7kg</option>
                                 <option value="11kg">11kg</option>
                                 <option value="22kg">22kg</option>
                                 <option value="50kg">50kg</option>
-                                <option value="N/A">N/A</option>
-                            </select>
-                        </div>
-                        <div>
-                            <label class="block text-sm font-medium text-gray-700 mb-2">Stock Status</label>
-                            <select id="stockFilter" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30">
-                                <option value="">All Stock</option>
-                                <option value="in_stock">In Stock</option>
-                                <option value="low_stock">Low Stock</option>
-                                <option value="out_of_stock">Out of Stock</option>
                             </select>
                         </div>
                     </div>
@@ -1150,24 +1357,16 @@ if ($categoriesResult) {
                         <table class="w-full" id="productTable">
                             <thead class="bg-gray-50">
                                 <tr>
-                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider w-10">
-                                        <input type="checkbox" id="selectAll" class="w-4 h-4 rounded border-gray-300 text-primary focus:ring-primary">
-                                    </th>
                                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Product</th>
                                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Category</th>
                                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Brand</th>
-                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Size</th>
                                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Price (₱)</th>
-                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Stock Qty</th>
                                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Actions</th>
                                 </tr>
                             </thead>
                             <tbody class="divide-y divide-gray-100">
                                 <?php foreach ($products as $product): ?>
-                                <tr class="hover:bg-gray-50 transition-colors" data-min-stock="<?php echo (int) ($product['minStock'] ?? 0); ?>">
-                                    <td class="px-6 py-4 whitespace-nowrap">
-                                        <input type="checkbox" class="product-checkbox w-4 h-4 rounded border-gray-300 text-primary focus:ring-primary" value="<?php echo $product['id']; ?>">
-                                    </td>
+                                <tr class="hover:bg-gray-50 transition-colors">
                                     <td class="px-6 py-4 whitespace-nowrap">
                                         <div class="flex items-center gap-3">
                                             <?php if (!empty($product['image'])): ?>
@@ -1179,34 +1378,29 @@ if ($categoriesResult) {
                                                     </svg>
                                                 </div>
                                             <?php endif; ?>
-                                            <span class="text-sm font-medium text-gray-800"><?php echo htmlspecialchars($product['name']); ?></span>
+                                            <div>
+                                                <span class="text-sm font-medium text-gray-800"><?php echo htmlspecialchars($product['name']); ?></span>
+                                                <?php if (!($product['pair_ok'] ?? true)): ?>
+                                                    <div class="mt-1">
+                                                        <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-amber-100 text-amber-800">Pair Missing</span>
+                                                    </div>
+                                                <?php endif; ?>
+                                            </div>
                                         </div>
                                     </td>
-                                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-600"><?php echo htmlspecialchars($product['category']); ?></td>
-                                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-600"><?php echo htmlspecialchars($product['brand'] ?? 'N/A'); ?></td>
-                                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-600"><?php echo htmlspecialchars($product['size'] ?? 'N/A'); ?></td>
-                                    <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-800">₱<?php echo number_format($product['price'], 2); ?></td>
-                                    <td class="px-6 py-4 whitespace-nowrap text-sm">
-                                        <?php
-                                        $stockQty = (int) ($product['stockQuantity'] ?? 0);
-                                        $minStock = (int) ($product['minStock'] ?? 0);
-                                        $isLowStock = $stockQty < $minStock;
-                                        $isCritical = $stockQty === 0;
-                                        ?>
-                                        <div class="flex items-center gap-2">
-                                            <span class="<?php echo $isLowStock ? 'font-semibold text-red-600' : 'font-medium text-green-600'; ?>"><?php echo $stockQty; ?></span>
-                                            <?php if ($isCritical): ?>
-                                                <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-red-100 text-red-800">Out of Stock</span>
-                                            <?php elseif ($isLowStock): ?>
-                                                <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-orange-100 text-orange-800">Low Stock</span>
-                                            <?php else: ?>
-                                                <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-green-100 text-green-800">In Stock</span>
+                                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-600">
+                                        <div>
+                                            <div><?php echo htmlspecialchars($product['category']); ?></div>
+                                            <?php if (!($product['pair_ok'] ?? true)): ?>
+                                                <div class="mt-1 text-xs text-amber-700 max-w-xs"><?php echo htmlspecialchars($product['pair_warning'] ?? ''); ?></div>
                                             <?php endif; ?>
                                         </div>
                                     </td>
+                                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-600"><?php echo htmlspecialchars($product['brand'] ?? 'N/A'); ?></td>
+                                    <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-800">₱<?php echo number_format($product['price'], 2); ?></td>
                                     <td class="px-6 py-4 whitespace-nowrap text-sm">
                                         <div class="flex items-center space-x-1">
-                                            <button onclick="editProduct('<?php echo $product['id']; ?>', this)" data-description="<?php echo htmlspecialchars($product['description'] ?? '', ENT_QUOTES); ?>" data-image="<?php echo htmlspecialchars($product['image'] ?? '', ENT_QUOTES); ?>" data-name="<?php echo htmlspecialchars($product['name'] ?? '', ENT_QUOTES); ?>" data-category="<?php echo htmlspecialchars($product['category'] ?? '', ENT_QUOTES); ?>" data-brand="<?php echo htmlspecialchars($product['brand'] ?? '', ENT_QUOTES); ?>" data-size="<?php echo htmlspecialchars($product['size'] ?? '', ENT_QUOTES); ?>" data-type="<?php echo htmlspecialchars($product['type'] ?? '', ENT_QUOTES); ?>" data-price="<?php echo htmlspecialchars((string) $product['price'], ENT_QUOTES); ?>" data-stock-quantity="<?php echo (int) ($product['stockQuantity'] ?? 0); ?>" data-min-stock="<?php echo (int) ($product['minStock'] ?? 0); ?>" class="p-2 text-blue-600 hover:bg-blue-50 rounded-lg transition-colors" title="Edit Product">
+                                            <button onclick="editProduct('<?php echo $product['id']; ?>', this)" data-description="<?php echo htmlspecialchars($product['description'] ?? '', ENT_QUOTES); ?>" data-image="<?php echo htmlspecialchars($product['image'] ?? '', ENT_QUOTES); ?>" data-name="<?php echo htmlspecialchars($product['name'] ?? '', ENT_QUOTES); ?>" data-category="<?php echo htmlspecialchars($product['category'] ?? '', ENT_QUOTES); ?>" data-brand="<?php echo htmlspecialchars($product['brand'] ?? '', ENT_QUOTES); ?>" data-size="<?php echo htmlspecialchars($product['size'] ?? '', ENT_QUOTES); ?>" data-variant-type="<?php echo htmlspecialchars($product['variant_type'] ?? '', ENT_QUOTES); ?>" data-price="<?php echo htmlspecialchars((string) $product['price'], ENT_QUOTES); ?>" data-stock-quantity="<?php echo (int) ($product['stockQuantity'] ?? 0); ?>" data-pair-warning="<?php echo htmlspecialchars((string) ($product['pair_warning'] ?? ''), ENT_QUOTES); ?>" class="p-2 text-blue-600 hover:bg-blue-50 rounded-lg transition-colors" title="Edit Product">
                                                 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"></path>
                                                 </svg>
@@ -1214,17 +1408,6 @@ if ($categoriesResult) {
                                             <button onclick="deleteProduct('<?php echo $product['id']; ?>', this)" data-name="<?php echo htmlspecialchars($product['name'] ?? '', ENT_QUOTES); ?>" class="p-2 text-red-600 hover:bg-red-50 rounded-lg transition-colors" title="Delete Product">
                                                 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path>
-                                                </svg>
-                                            </button>
-                                            <button
-                                                onclick="openTransferModal('<?php echo $product['id']; ?>', this)"
-                                                data-product-id="<?php echo (int) $product['id']; ?>"
-                                                data-name="<?php echo htmlspecialchars($product['name'] ?? '', ENT_QUOTES); ?>"
-                                                class="p-2 text-blue-700 hover:bg-blue-50 rounded-lg transition-colors"
-                                                title="Transfer Product"
-                                            >
-                                                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"></path>
                                                 </svg>
                                             </button>
                                         </div>
@@ -1293,15 +1476,18 @@ if ($categoriesResult) {
                 <div id="transfer-history" class="bg-white rounded-2xl shadow-sm fade-in">
                     <div class="p-6 border-b border-gray-100 flex items-center justify-between">
                         <div>
-                            <h3 class="text-lg font-semibold text-gray-800">Recent Transfers</h3>
-                            <p class="text-sm text-gray-500 mt-1">Latest branch-to-branch product movements</p>
+                            <h3 class="text-lg font-semibold text-gray-800">Recent Inventory Movements</h3>
+                            <p class="text-sm text-gray-500 mt-1">Latest stock in, stock out, repair, adjustment, and transfer activity</p>
                         </div>
-                        
+                        <button onclick="viewRealStockMovements()" class="px-4 py-2 text-sm font-medium text-blue-600 bg-blue-50 hover:bg-blue-100 rounded-xl transition-colors">
+                            View All
+                        </button>
                     </div>
                     <div class="overflow-x-auto">
                         <table class="w-full">
                             <thead class="bg-gray-50">
                                 <tr>
+                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Type</th>
                                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Product</th>
                                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Route</th>
                                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Quantity</th>
@@ -1311,23 +1497,56 @@ if ($categoriesResult) {
                                 </tr>
                             </thead>
                             <tbody class="divide-y divide-gray-100">
-                                <?php if (empty($recentTransfers)): ?>
+                                <?php if (empty($recentMovements)): ?>
                                     <tr>
-                                        <td colspan="6" class="px-6 py-10 text-center text-sm text-gray-500">
-                                            No transfers yet. Use the Transfer button above to move product quantity between branches.
+                                        <td colspan="7" class="px-6 py-10 text-center text-sm text-gray-500">
+                                            No inventory movements yet. Stock changes will appear here once they are saved to `stock_movements`.
                                         </td>
                                     </tr>
                                 <?php else: ?>
-                                    <?php foreach ($recentTransfers as $transfer): ?>
+                                    <?php foreach ($recentMovements as $movement): ?>
                                         <tr class="hover:bg-gray-50 transition-colors">
-                                            <td class="px-6 py-4 text-sm font-medium text-gray-800"><?php echo htmlspecialchars($transfer['product_name']); ?></td>
-                                            <td class="px-6 py-4 text-sm text-gray-600">
-                                                <?php echo htmlspecialchars($transfer['source_branch_name']); ?> to <?php echo htmlspecialchars($transfer['destination_branch_name']); ?>
+                                            <td class="px-6 py-4 text-sm">
+                                                <?php
+                                                    $movementType = (string) ($movement['action_type'] ?? '');
+                                                    $movementBadgeClass = 'bg-gray-100 text-gray-700';
+
+                                                    if ($movementType === 'Stock In') {
+                                                        $movementBadgeClass = 'bg-green-100 text-green-700';
+                                                    } elseif ($movementType === 'Stock Out') {
+                                                        $movementBadgeClass = 'bg-red-100 text-red-700';
+                                                    } elseif ($movementType === 'Transfer') {
+                                                        $movementBadgeClass = 'bg-blue-100 text-blue-700';
+                                                    } elseif ($movementType === 'Adjustment') {
+                                                        $movementBadgeClass = 'bg-amber-100 text-amber-700';
+                                                    } elseif ($movementType === 'Repair') {
+                                                        $movementBadgeClass = 'bg-purple-100 text-purple-700';
+                                                    }
+                                                ?>
+                                                <span class="inline-flex px-2.5 py-1 rounded-full text-xs font-semibold <?php echo $movementBadgeClass; ?>">
+                                                    <?php echo htmlspecialchars($movementType); ?>
+                                                </span>
                                             </td>
-                                            <td class="px-6 py-4 text-sm text-gray-600"><?php echo (int) $transfer['quantity']; ?></td>
-                                            <td class="px-6 py-4 text-sm text-gray-600"><?php echo htmlspecialchars($transfer['remarks'] ?: '-'); ?></td>
-                                            <td class="px-6 py-4 text-sm text-gray-600"><?php echo htmlspecialchars($transfer['user_name']); ?></td>
-                                            <td class="px-6 py-4 text-sm text-gray-600"><?php echo date('M d, Y h:i A', strtotime($transfer['created_at'])); ?></td>
+                                            <td class="px-6 py-4 text-sm font-medium text-gray-800"><?php echo htmlspecialchars($movement['product_name']); ?></td>
+                                            <td class="px-6 py-4 text-sm text-gray-600">
+                                                <?php
+                                                    $sourceBranchName = trim((string) ($movement['source_branch_name'] ?? ''));
+                                                    $destinationBranchName = trim((string) ($movement['destination_branch_name'] ?? ''));
+                                                    if ($movementType === 'Transfer') {
+                                                        echo htmlspecialchars($sourceBranchName . ' to ' . $destinationBranchName);
+                                                    } elseif ($movementType === 'Stock Out') {
+                                                        echo htmlspecialchars($sourceBranchName !== '' ? $sourceBranchName : 'Source branch');
+                                                    } elseif ($movementType === 'Stock In') {
+                                                        echo htmlspecialchars($destinationBranchName !== '' ? $destinationBranchName : 'Destination branch');
+                                                    } else {
+                                                        echo htmlspecialchars(trim($sourceBranchName . ($sourceBranchName !== '' && $destinationBranchName !== '' ? ' / ' : '') . $destinationBranchName) ?: '-');
+                                                    }
+                                                ?>
+                                            </td>
+                                            <td class="px-6 py-4 text-sm text-gray-600"><?php echo (int) $movement['quantity']; ?></td>
+                                            <td class="px-6 py-4 text-sm text-gray-600"><?php echo htmlspecialchars($movement['remarks'] ?: '-'); ?></td>
+                                            <td class="px-6 py-4 text-sm text-gray-600"><?php echo htmlspecialchars($movement['user_name']); ?></td>
+                                            <td class="px-6 py-4 text-sm text-gray-600"><?php echo date('M d, Y h:i A', strtotime($movement['created_at'])); ?></td>
                                         </tr>
                                     <?php endforeach; ?>
                                 <?php endif; ?>
@@ -1375,6 +1594,7 @@ if ($categoriesResult) {
         const inventoryBranches = <?php echo json_encode($branchList); ?>;
         const productBranchStock = <?php echo json_encode($branchInventoryMap); ?>;
         const userBranchId = <?php echo json_encode($loggedInBranchId); ?>;
+        const recentStockMovements = <?php echo json_encode($recentMovements); ?>;
 
         function escapeHtml(value) {
             return String(value ?? '')
@@ -1383,6 +1603,33 @@ if ($categoriesResult) {
                 .replace(/>/g, '&gt;')
                 .replace(/"/g, '&quot;')
                 .replace(/'/g, '&#039;');
+        }
+
+        function formatMovementRoute(movement) {
+            const type = movement.action_type || '';
+            const source = movement.source_branch_name || '';
+            const destination = movement.destination_branch_name || '';
+
+            if (type === 'Transfer') {
+                return `${source || 'Unknown'} to ${destination || 'Unknown'}`;
+            }
+            if (type === 'Stock Out') {
+                return source || 'Unknown';
+            }
+            if (type === 'Stock In') {
+                return destination || 'Unknown';
+            }
+
+            return [source, destination].filter(Boolean).join(' / ') || '-';
+        }
+
+        function getMovementBadgeClass(type) {
+            if (type === 'Stock In') return 'bg-green-100 text-green-700';
+            if (type === 'Stock Out') return 'bg-red-100 text-red-700';
+            if (type === 'Transfer') return 'bg-blue-100 text-blue-700';
+            if (type === 'Adjustment') return 'bg-amber-100 text-amber-700';
+            if (type === 'Repair') return 'bg-purple-100 text-purple-700';
+            return 'bg-gray-100 text-gray-700';
         }
 
         function buildTransferProductOptions(selectedProductId = '') {
@@ -1447,7 +1694,7 @@ if ($categoriesResult) {
             Swal.fire({
                 title: 'Stock In',
                 html: `
-                    <div class="text-left">
+                    <div class="text-left max-h-[60vh] overflow-y-auto pr-2">
                         <div class="mb-4">
                             <label class="block text-sm font-medium text-gray-700 mb-2">Select Item</label>
                             <select id="stockInItem" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
@@ -1521,7 +1768,7 @@ if ($categoriesResult) {
             Swal.fire({
                 title: 'Stock Out',
                 html: `
-                    <div class="text-left">
+                    <div class="text-left max-h-[60vh] overflow-y-auto pr-2">
                         <div class="mb-4">
                             <label class="block text-sm font-medium text-gray-700 mb-2">Select Item</label>
                             <select id="stockOutItem" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
@@ -1602,7 +1849,7 @@ if ($categoriesResult) {
             Swal.fire({
                 title: 'Adjust Inventory',
                 html: `
-                    <div class="text-left">
+                    <div class="text-left max-h-[60vh] overflow-y-auto pr-2">
                         <div class="mb-4">
                             <label class="block text-sm font-medium text-gray-700 mb-2">Select Item</label>
                             <select id="adjustItem" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
@@ -1687,7 +1934,7 @@ if ($categoriesResult) {
             Swal.fire({
                 title: 'Mark for Repair',
                 html: `
-                    <div class="text-left">
+                    <div class="text-left max-h-[60vh] overflow-y-auto pr-2">
                         <div class="mb-4">
                             <label class="block text-sm font-medium text-gray-700 mb-2">Select Item</label>
                             <select id="repairItem" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
@@ -1769,7 +2016,7 @@ if ($categoriesResult) {
             Swal.fire({
                 title: selectedProductName ? `Transfer ${selectedProductName}` : 'Transfer Product',
                 html: `
-                    <div class="text-left">
+                    <div class="text-left max-h-[60vh] overflow-y-auto pr-2">
                         <div class="mb-4">
                             <label class="block text-sm font-medium text-gray-700 mb-2">Product</label>
                             <div class="w-full px-4 py-2.5 bg-gray-100 border border-gray-200 rounded-xl text-sm text-gray-800 font-medium">
@@ -1916,6 +2163,65 @@ if ($categoriesResult) {
             });
         }
 
+        function viewRealStockMovements() {
+            const movementRows = recentStockMovements.length
+                ? recentStockMovements.map((movement) => `
+                    <tr class="border-b border-gray-100">
+                        <td class="p-3">
+                            <span class="inline-flex px-2.5 py-1 rounded-full text-xs font-semibold ${getMovementBadgeClass(movement.action_type)}">
+                                ${escapeHtml(movement.action_type || 'Unknown')}
+                            </span>
+                        </td>
+                        <td class="p-3 text-sm text-gray-700">${escapeHtml(movement.product_name || 'N/A')}</td>
+                        <td class="p-3 text-sm text-gray-600">${escapeHtml(formatMovementRoute(movement))}</td>
+                        <td class="p-3 text-sm text-gray-600">${escapeHtml(movement.quantity ?? 0)}</td>
+                        <td class="p-3 text-sm text-gray-600">${escapeHtml(movement.user_name || 'System')}</td>
+                        <td class="p-3 text-sm text-gray-600">${escapeHtml(movement.created_at || '')}</td>
+                    </tr>
+                `).join('')
+                : `
+                    <tr>
+                        <td colspan="6" class="p-6 text-center text-sm text-gray-500">No stock movement records found.</td>
+                    </tr>
+                `;
+
+            Swal.fire({
+                title: 'Stock Movement Logs',
+                html: `
+                    <div class="text-left">
+                        <p class="text-sm text-gray-600 mb-4">Recent inventory movements saved in the system.</p>
+                        <div class="max-h-[420px] overflow-auto border border-gray-100 rounded-xl">
+                            <table class="w-full text-left">
+                                <thead class="bg-gray-50 sticky top-0">
+                                    <tr>
+                                        <th class="p-3 text-xs font-semibold text-gray-500 uppercase">Type</th>
+                                        <th class="p-3 text-xs font-semibold text-gray-500 uppercase">Product</th>
+                                        <th class="p-3 text-xs font-semibold text-gray-500 uppercase">Route</th>
+                                        <th class="p-3 text-xs font-semibold text-gray-500 uppercase">Qty</th>
+                                        <th class="p-3 text-xs font-semibold text-gray-500 uppercase">By</th>
+                                        <th class="p-3 text-xs font-semibold text-gray-500 uppercase">Created</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    ${movementRows}
+                                </tbody>
+                            </table>
+                        </div>
+                        <div class="mt-3 text-xs text-gray-500">
+                            If this stays empty, check whether the stock change flow is writing rows into the <code>stock_movements</code> table.
+                        </div>
+                    </div>
+                `,
+                width: '980px',
+                confirmButtonText: 'Close',
+                confirmButtonColor: '#2563eb',
+                customClass: {
+                    popup: 'rounded-2xl',
+                    confirmButton: 'rounded-xl px-6 py-2.5 text-sm font-medium'
+                }
+            });
+        }
+
         // Edit Item
         function editItem(id) {
             // Find the item details from the table
@@ -1932,7 +2238,7 @@ if ($categoriesResult) {
             Swal.fire({
                 title: 'Edit Item - ' + id,
                 html: `
-                    <div class="text-left">
+                    <div class="text-left max-h-[60vh] overflow-y-auto pr-2">
                         <div class="space-y-4">
                             <div>
                                 <label class="block text-sm font-medium text-gray-700 mb-2">Item ID</label>
@@ -2025,6 +2331,9 @@ if ($categoriesResult) {
         async function submitInventoryAction(formData) {
             const response = await fetch(window.location.href, {
                 method: 'POST',
+                headers: {
+                    'Accept': 'application/json'
+                },
                 body: formData
             });
 
@@ -2071,67 +2380,262 @@ if ($categoriesResult) {
             });
         }
 
+        // Function to update variant and size options based on brand
+        function updateVariantAndSizeOptions() {
+            const brand = document.getElementById('productBrand').value;
+            const variantSelect = document.getElementById('productVariantType');
+            const sizeSelect = document.getElementById('productSize');
+
+            // Clear existing options
+            variantSelect.innerHTML = '<option value="">Select Variant</option>';
+            sizeSelect.innerHTML = '<option value="">Select Size</option>';
+
+            if (brand === 'Tin&Mig Gas') {
+                // Tin&Mig Gas: Pull-Valve only, sizes: 50kg, 22kg, 11kg, 5kg, 2.7kg
+                variantSelect.innerHTML += '<option value="Pull-Valve">Pull-Valve</option>';
+                sizeSelect.innerHTML += '<option value="50kg">50kg</option>';
+                sizeSelect.innerHTML += '<option value="22kg">22kg</option>';
+                sizeSelect.innerHTML += '<option value="11kg">11kg</option>';
+                sizeSelect.innerHTML += '<option value="5kg">5kg</option>';
+                sizeSelect.innerHTML += '<option value="2.7kg">2.7kg</option>';
+            } else if (brand === 'Petron Gasul') {
+                // Petron Gasul: Pull-Valve and Snap-on, sizes: 11kg, 7kg, 2.7kg
+                variantSelect.innerHTML += '<option value="Pull-Valve">Pull-Valve</option>';
+                variantSelect.innerHTML += '<option value="Snap-on">Snap-on</option>';
+                sizeSelect.innerHTML += '<option value="11kg">11kg</option>';
+                sizeSelect.innerHTML += '<option value="7kg">7kg</option>';
+                sizeSelect.innerHTML += '<option value="2.7kg">2.7kg</option>';
+            } else {
+                // Default options for accessories or other
+                variantSelect.innerHTML += '<option value="Pull-Valve">Pull-Valve</option>';
+                variantSelect.innerHTML += '<option value="Snap-on">Snap-on</option>';
+                sizeSelect.innerHTML += '<option value="2.7kg">2.7kg</option>';
+                sizeSelect.innerHTML += '<option value="5kg">5kg</option>';
+                sizeSelect.innerHTML += '<option value="7kg">7kg</option>';
+                sizeSelect.innerHTML += '<option value="11kg">11kg</option>';
+                sizeSelect.innerHTML += '<option value="22kg">22kg</option>';
+                sizeSelect.innerHTML += '<option value="50kg">50kg</option>';
+            }
+        }
+
+        // Function to update variant and size options for edit modal
+        function updateEditVariantAndSizeOptions() {
+            const brand = document.getElementById('editProductBrand').value;
+            const variantSelect = document.getElementById('editProductVariantType');
+            const sizeSelect = document.getElementById('editProductSize');
+
+            // Clear existing options
+            variantSelect.innerHTML = '<option value="">Select Variant</option>';
+            sizeSelect.innerHTML = '<option value="">Select Size</option>';
+
+            if (brand === 'Tin&Mig Gas') {
+                // Tin&Mig Gas: Pull-Valve only, sizes: 50kg, 22kg, 11kg, 5kg, 2.7kg
+                variantSelect.innerHTML += '<option value="Pull-Valve">Pull-Valve</option>';
+                sizeSelect.innerHTML += '<option value="50kg">50kg</option>';
+                sizeSelect.innerHTML += '<option value="22kg">22kg</option>';
+                sizeSelect.innerHTML += '<option value="11kg">11kg</option>';
+                sizeSelect.innerHTML += '<option value="5kg">5kg</option>';
+                sizeSelect.innerHTML += '<option value="2.7kg">2.7kg</option>';
+            } else if (brand === 'Petron Gasul') {
+                // Petron Gasul: Pull-Valve and Snap-on, sizes: 11kg, 7kg, 2.7kg
+                variantSelect.innerHTML += '<option value="Pull-Valve">Pull-Valve</option>';
+                variantSelect.innerHTML += '<option value="Snap-on">Snap-on</option>';
+                sizeSelect.innerHTML += '<option value="11kg">11kg</option>';
+                sizeSelect.innerHTML += '<option value="7kg">7kg</option>';
+                sizeSelect.innerHTML += '<option value="2.7kg">2.7kg</option>';
+            } else {
+                // Default options for accessories or other
+                variantSelect.innerHTML += '<option value="Pull-Valve">Pull-Valve</option>';
+                variantSelect.innerHTML += '<option value="Snap-on">Snap-on</option>';
+                sizeSelect.innerHTML += '<option value="2.7kg">2.7kg</option>';
+                sizeSelect.innerHTML += '<option value="5kg">5kg</option>';
+                sizeSelect.innerHTML += '<option value="7kg">7kg</option>';
+                sizeSelect.innerHTML += '<option value="11kg">11kg</option>';
+                sizeSelect.innerHTML += '<option value="22kg">22kg</option>';
+                sizeSelect.innerHTML += '<option value="50kg">50kg</option>';
+            }
+        }
+
+        // Function to handle category change
+        function handleCategoryChange() {
+            const category = document.getElementById('productCategory')?.value;
+            const accessoryDropdown = document.getElementById('accessoryDropdown');
+            const brandSelect = document.getElementById('productBrand');
+            const sizeSelect = document.getElementById('productSize');
+            const variantSelect = document.getElementById('productVariantType');
+            const cylinderPriceFields = document.getElementById('cylinderPriceFields');
+
+            // Handle Accessories dropdown
+            if (category === 'Accessories') {
+                accessoryDropdown.style.display = 'block';
+                brandSelect.value = 'Tin&Mig Gas';
+                if (!Array.from(sizeSelect.options).some(option => option.value === 'N/A')) {
+                    sizeSelect.add(new Option('N/A', 'N/A'));
+                }
+                if (!Array.from(variantSelect.options).some(option => option.value === 'N/A')) {
+                    variantSelect.add(new Option('N/A', 'N/A'));
+                }
+                sizeSelect.value = 'N/A';
+                variantSelect.value = 'N/A';
+                // Hide cylinder price fields for accessories
+                if (cylinderPriceFields) cylinderPriceFields.classList.add('hidden');
+            } else if (category === 'Cylinder Tanks') {
+                accessoryDropdown.style.display = 'none';
+                document.getElementById('accessorySelect').value = '';
+                if (sizeSelect.value === 'N/A') {
+                    sizeSelect.value = '';
+                }
+                if (variantSelect.value === 'N/A') {
+                    variantSelect.value = '';
+                }
+                // Show cylinder price fields for cylinder tanks
+                if (cylinderPriceFields) cylinderPriceFields.classList.remove('hidden');
+            } else {
+                accessoryDropdown.style.display = 'none';
+                document.getElementById('accessorySelect').value = '';
+                if (sizeSelect.value === 'N/A') {
+                    sizeSelect.value = '';
+                }
+                if (variantSelect.value === 'N/A') {
+                    variantSelect.value = '';
+                }
+                // Hide cylinder price fields for other categories
+                if (cylinderPriceFields) cylinderPriceFields.classList.add('hidden');
+            }
+
+            // No stock quantity fields are shown in the product modal.
+        }
+
+        // Function to fill accessory data
+        function fillAccessoryData() {
+            const accessorySelect = document.getElementById('accessorySelect');
+            const selectedValue = accessorySelect?.value;
+            
+            if (selectedValue && selectedValue !== '') {
+                const [name, price] = selectedValue.split('|');
+
+                // Fill price
+                document.getElementById('productPrice').value = price;
+                
+                // Set category to Accessories (should already be set)
+                document.getElementById('productCategory').value = 'Accessories';
+                
+                // Set brand to default
+                document.getElementById('productBrand').value = 'Tin&Mig Gas';
+                
+                // Set size and variant to N/A for accessories
+                const sizeSelect = document.getElementById('productSize');
+                const variantSelect = document.getElementById('productVariantType');
+                
+                // Add N/A option if not present
+                if (!Array.from(sizeSelect.options).some(option => option.value === 'N/A')) {
+                    const naOption = new Option('N/A', 'N/A');
+                    sizeSelect.add(naOption);
+                }
+                if (!Array.from(variantSelect.options).some(option => option.value === 'N/A')) {
+                    const naOption = new Option('N/A', 'N/A');
+                    variantSelect.add(naOption);
+                }
+                
+                sizeSelect.value = 'N/A';
+                variantSelect.value = 'N/A';
+            }
+        }
+
         // Add New Product Modal
         function openAddProductModal() {
             Swal.fire({
                 title: 'Add New Product',
                 html: `
-                    <div class="text-left">
-                        <div class="mb-4">
-                            <label class="block text-sm font-medium text-gray-700 mb-2">Product Name *</label>
-                            <input type="text" id="productName" placeholder="e.g., 11kg LPG Cylinder" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/30">
+                    <div class="text-left max-h-[60vh] overflow-y-auto pr-2">
+                        <div class="mb-4 rounded-2xl border border-blue-200 bg-gradient-to-r from-blue-50 to-sky-50 p-4">
+                            <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs text-gray-700">
+                                <div>
+                                    <p class="font-bold uppercase tracking-wide text-blue-800 mb-2">Product Categories</p>
+                                    <ul class="space-y-1">
+                                        <li>1. Cylinder Tanks (includes filled or empty)</li>
+                                        <li>2. LPG Accessories (regulators, hoses, etc.)</li>
+                                    </ul>
+                                </div>
+                                <div>
+                                    <p class="font-bold uppercase tracking-wide text-blue-800 mb-2">Brand Rules</p>
+                                    <ul class="space-y-1">
+                                        <li>Tin&amp;Mig Gas: Pull-Valve only, sizes 50kg, 22kg, 11kg, 5kg, 2.7kg</li>
+                                        <li>Petron Gasul: Pull-Valve or Snap-on, sizes 11kg, 7kg, 2.7kg</li>
+                                    </ul>
+                                </div>
+                            </div>
                         </div>
                         <div class="grid grid-cols-2 gap-4 mb-4">
                             <div>
                                 <label class="block text-sm font-medium text-gray-700 mb-2">Category *</label>
-                                <select id="productCategory" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/30">
+                                <select id="productCategory" onchange="handleCategoryChange()" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/30">
                                     <option value="">Select Category</option>
-                                    <option value="LPG Refill">LPG Refill</option>
                                     <option value="Cylinder Tanks">Cylinder Tanks</option>
-                                    <option value="Accessories">Accessories</option>
+                                    <option value="Accessories">LPG Accessories</option>
                                 </select>
                             </div>
-                            <div>
-                                <label class="block text-sm font-medium text-gray-700 mb-2">Brand *</label>
-                                <select id="productBrand" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/30">
-                                    <option value="">Select Brand</option>
-                                    <option value="Tin&Mig">Tin&Mig</option>
-                                    <option value="Gasul">Gasul</option>
+                            <div id="accessoryDropdown" style="display: none;">
+                                <label class="block text-sm font-medium text-gray-700 mb-2">Select Accessory *</label>
+                                <select id="accessorySelect" onchange="fillAccessoryData()" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/30">
+                                    <option value="">Select an accessory...</option>
+                                    <option value="Regulator|450.00">Regulator - ₱450.00</option>
+                                    <option value="Burner|280.00">Burner - ₱280.00</option>
+                                    <option value="Hose 1.5m|150.00">Hose 1.5m - ₱150.00</option>
+                                    <option value="Clamp|45.00">Clamp - ₱45.00</option>
+                                    <option value="Mgas Gasket|25.00">Mgas Gasket - ₱25.00</option>
+                                    <option value="SK Gasket|30.00">SK Gasket - ₱30.00</option>
+                                    <option value="Cup Burner|320.00">Cup Burner - ₱320.00</option>
+                                    <option value="Controller|180.00">Controller - ₱180.00</option>
                                 </select>
                             </div>
                         </div>
-                        <div class="grid grid-cols-2 gap-4 mb-4">
+                        <div class="grid grid-cols-3 gap-4 mb-4">
+                            <div>
+                                <label class="block text-sm font-medium text-gray-700 mb-2">Brand *</label>
+                                <select id="productBrand" onchange="updateVariantAndSizeOptions()" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/30">
+                                    <option value="">Select Brand</option>
+                                    <option value="Tin&Mig Gas">Tin&Mig Gas</option>
+                                    <option value="Petron Gasul">Petron Gasul</option>
+                                </select>
+                            </div>
                             <div>
                                 <label class="block text-sm font-medium text-gray-700 mb-2">Size *</label>
                                 <select id="productSize" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/30">
                                     <option value="">Select Size</option>
                                     <option value="2.7kg">2.7kg</option>
                                     <option value="5kg">5kg</option>
+                                    <option value="7kg">7kg</option>
                                     <option value="11kg">11kg</option>
                                     <option value="22kg">22kg</option>
                                     <option value="50kg">50kg</option>
-                                    <option value="N/A">N/A</option>
                                 </select>
                             </div>
                             <div>
-                                <label class="block text-sm font-medium text-gray-700 mb-2">Product Type</label>
-                                <input type="text" id="productType" placeholder="e.g., Standard (Optional)" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/30">
-                            </div>
-                        </div>
-                        <div class="grid grid-cols-2 gap-4 mb-4">
-                            <div>
-                                <label class="block text-sm font-medium text-gray-700 mb-2">Unit Price (₱) *</label>
-                                <input type="number" id="productPrice" placeholder="0.00" step="0.01" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/30">
-                            </div>
-                            <div>
-                                <label class="block text-sm font-medium text-gray-700 mb-2">Stock Quantity *</label>
-                                <input type="number" id="productStockQuantity" placeholder="0" value="0" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/30">
+                                <label class="block text-sm font-medium text-gray-700 mb-2">Variant Type *</label>
+                                <select id="productVariantType" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/30">
+                                    <option value="">Select Variant</option>
+                                    <option value="Pull-Valve">Pull-Valve</option>
+                                    <option value="Snap-on">Snap-on</option>
+                                </select>
                             </div>
                         </div>
                         <div class="grid grid-cols-1 gap-4 mb-4">
                             <div>
-                                <label class="block text-sm font-medium text-gray-700 mb-2">Minimum Stock Level *</label>
-                                <input type="number" id="productMinStock" placeholder="50" value="50" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/30">
+                                <label class="block text-sm font-medium text-gray-700 mb-2">Unit Price (₱) *</label>
+                                <input type="number" id="productPrice" placeholder="0.00" step="0.01" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/30">
+                            </div>
+                        </div>
+                        <div id="cylinderPriceFields" class="hidden grid grid-cols-2 gap-4 mb-4">
+                            <div>
+                                <label class="block text-sm font-medium text-gray-700 mb-2">Refill Price (₱)</label>
+                                <input type="number" id="productRefillPrice" placeholder="0.00" step="0.01" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-green-500/30">
+                                <p class="text-xs text-gray-500 mt-1">Price for refill only transactions</p>
+                            </div>
+                            <div>
+                                <label class="block text-sm font-medium text-gray-700 mb-2">Tank + Refill Price (₱)</label>
+                                <input type="number" id="productTankRefillPrice" placeholder="0.00" step="0.01" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
+                                <p class="text-xs text-gray-500 mt-1">Price for buy tank + refill transactions</p>
                             </div>
                         </div>
                         <div class="mb-4">
@@ -2145,7 +2649,7 @@ if ($categoriesResult) {
                         </div>
                     </div>
                 `,
-                width: '600px',
+                width: '900px',
                 showCancelButton: true,
                 confirmButtonText: 'Add Product',
                 cancelButtonText: 'Cancel',
@@ -2156,20 +2660,50 @@ if ($categoriesResult) {
                     confirmButton: 'rounded-xl px-6 py-2.5 text-sm font-medium',
                     cancelButton: 'rounded-xl px-6 py-2.5 text-sm font-medium'
                 },
+                didOpen: () => {
+                    // Initialize accessory dropdown state
+                    handleCategoryChange();
+                    
+                    // Add N/A options to size and variant selects for accessories
+                    const sizeSelect = document.getElementById('productSize');
+                    const variantSelect = document.getElementById('productVariantType');
+                    
+                    if (!Array.from(sizeSelect.options).some(option => option.value === 'N/A')) {
+                        const naOption = new Option('N/A', 'N/A');
+                        sizeSelect.add(naOption);
+                    }
+                    if (!Array.from(variantSelect.options).some(option => option.value === 'N/A')) {
+                        const naOption = new Option('N/A', 'N/A');
+                        variantSelect.add(naOption);
+                    }
+                },
                 preConfirm: async () => {
-                    const name = document.getElementById('productName').value;
                     const category = document.getElementById('productCategory').value;
                     const brand = document.getElementById('productBrand').value;
                     const size = document.getElementById('productSize').value;
-                    const type = document.getElementById('productType').value;
+                    const variantType = document.getElementById('productVariantType').value;
                     const price = document.getElementById('productPrice').value;
-                    const stockQuantity = document.getElementById('productStockQuantity').value;
-                    const minStock = document.getElementById('productMinStock').value;
+                    const refillPrice = document.getElementById('productRefillPrice')?.value || '0';
+                    const tankRefillPrice = document.getElementById('productTankRefillPrice')?.value || '0';
                     const description = document.getElementById('productDescription').value;
                     const imageInput = document.getElementById('productImage');
                     const imageFile = imageInput.files[0];
 
-                    if (!name || !category || !brand || !size || !price || stockQuantity === '' || !minStock) {
+                    // Stock values are now defaulted to zero for product creation.
+                    const stockQuantity = 0;
+
+                    // Auto-generate product name based on category and size
+                    let name = '';
+                    if (category === 'Cylinder Tanks') {
+                        name = `${size} LPG Cylinder`;
+                    } else if (category === 'Accessories') {
+                        const accessoryValue = document.getElementById('accessorySelect').value || '';
+                        name = accessoryValue ? accessoryValue.split('|')[0] : '';
+                    }
+
+                    // Required fields: category and price always; brand, size, variant only for non-accessories
+                    const isAccessory = category === 'Accessories';
+                    if (!category || !price || (!isAccessory && (!brand || !size || !variantType))) {
                         Swal.showValidationMessage('Please fill in all required fields');
                         return false;
                     }
@@ -2179,13 +2713,8 @@ if ($categoriesResult) {
                         return false;
                     }
 
-                    if (parseFloat(stockQuantity) < 0) {
-                        Swal.showValidationMessage('Stock quantity cannot be negative');
-                        return false;
-                    }
-
-                    if (parseFloat(minStock) < 0) {
-                        Swal.showValidationMessage('Minimum stock level cannot be negative');
+                    if (category === 'Accessories' && !name) {
+                        Swal.showValidationMessage('Please select an accessory');
                         return false;
                     }
 
@@ -2195,10 +2724,11 @@ if ($categoriesResult) {
                     formData.append('category', category);
                     formData.append('brand', brand);
                     formData.append('size', size);
-                    formData.append('type', type);
+                    formData.append('variant_type', variantType);
                     formData.append('price', price);
+                    formData.append('refill_price', refillPrice);
+                    formData.append('tank_refill_price', tankRefillPrice);
                     formData.append('stock_quantity', stockQuantity);
-                    formData.append('min_stock', minStock);
                     formData.append('description', description);
 
                     if (imageFile) {
@@ -2219,24 +2749,88 @@ if ($categoriesResult) {
             });
         }
 
+        // Function to handle edit category change
+        function handleEditCategoryChange() {
+            const category = document.getElementById('editProductCategory')?.value;
+            const accessoryDropdown = document.getElementById('editAccessoryDropdown');
+            const cylinderPriceFields = document.getElementById('editCylinderPriceFields');
+            
+            if (category === 'Accessories') {
+                accessoryDropdown.style.display = 'block';
+                if (cylinderPriceFields) cylinderPriceFields.classList.add('hidden');
+            } else if (category === 'Cylinder Tanks') {
+                accessoryDropdown.style.display = 'none';
+                document.getElementById('editAccessorySelect').value = '';
+                if (cylinderPriceFields) cylinderPriceFields.classList.remove('hidden');
+            } else {
+                accessoryDropdown.style.display = 'none';
+                document.getElementById('editAccessorySelect').value = '';
+                if (cylinderPriceFields) cylinderPriceFields.classList.add('hidden');
+            }
+        }
+
+        // Function to fill edit accessory data
+        function fillEditAccessoryData() {
+            const accessorySelect = document.getElementById('editAccessorySelect');
+            const selectedValue = accessorySelect?.value;
+            
+            if (selectedValue && selectedValue !== '') {
+                const [name, price] = selectedValue.split('|');
+                
+                // Fill product name
+                document.getElementById('editProductName').value = name;
+                
+                // Fill price
+                document.getElementById('editProductPrice').value = price;
+                
+                // Set category to Accessories (should already be set)
+                document.getElementById('editProductCategory').value = 'Accessories';
+                
+                // Set brand to default
+                document.getElementById('editProductBrand').value = 'Tin&Mig Gas';
+                
+                // Set size and variant to N/A for accessories
+                const sizeSelect = document.getElementById('editProductSize');
+                const variantSelect = document.getElementById('editProductVariantType');
+                
+                // Add N/A option if not present
+                if (!Array.from(sizeSelect.options).some(option => option.value === 'N/A')) {
+                    const naOption = new Option('N/A', 'N/A');
+                    sizeSelect.add(naOption);
+                }
+                if (!Array.from(variantSelect.options).some(option => option.value === 'N/A')) {
+                    const naOption = new Option('N/A', 'N/A');
+                    variantSelect.add(naOption);
+                }
+                
+                sizeSelect.value = 'N/A';
+                variantSelect.value = 'N/A';
+            }
+        }
+
         function editProduct(id, buttonElement = null) {
             const editButton = buttonElement;
             const productName = editButton?.dataset.name || '';
             const category = editButton?.dataset.category || '';
             const brand = editButton?.dataset.brand || '';
             const size = editButton?.dataset.size || '';
-            const type = editButton?.dataset.type || '';
+            const variantType = editButton?.dataset.variantType || '';
             const price = editButton?.dataset.price || '';
             const stockQuantity = editButton?.dataset.stockQuantity || '0';
-            const minStock = editButton?.dataset.minStock || '0';
             const description = editButton?.dataset.description || '';
             const image = editButton?.dataset.image || '';
+            const pairWarning = editButton?.dataset.pairWarning || '';
 
             Swal.fire({
                 title: `Edit Product - ${productName}`,
                 html: `
-                    <div class="text-left">
+                    <div class="text-left max-h-[60vh] overflow-y-auto pr-2">
                         <div class="space-y-4">
+                            ${pairWarning ? `
+                                <div class="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+                                    ${pairWarning}
+                                </div>
+                            ` : ''}
                             <div>
                                 <label class="block text-sm font-medium text-gray-700 mb-2">Current Image</label>
                                 ${image ? `
@@ -2261,51 +2855,69 @@ if ($categoriesResult) {
                             <div class="grid grid-cols-2 gap-4">
                                 <div>
                                     <label class="block text-sm font-medium text-gray-700 mb-2">Category *</label>
-                                    <select id="editProductCategory" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
-                                        <option value="LPG Refill" ${category === 'LPG Refill' ? 'selected' : ''}>LPG Refill</option>
-                                        <option value="Cylinder Tanks" ${category === 'Cylinder Tanks' ? 'selected' : ''}>Cylinder Tanks</option>
+                                    <select id="editProductCategory" disabled class="w-full px-4 py-2.5 bg-gray-100 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30 cursor-not-allowed opacity-60">
+                                        <option value="Cylinder Tanks" ${(category === 'Cylinder Tanks' || category === 'Cylinder tanks') ? 'selected' : ''}>Cylinder Tanks</option>
                                         <option value="Accessories" ${category === 'Accessories' ? 'selected' : ''}>Accessories</option>
                                     </select>
                                 </div>
-                                <div>
-                                    <label class="block text-sm font-medium text-gray-700 mb-2">Brand *</label>
-                                    <select id="editProductBrand" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
-                                        <option value="Tin&Mig" ${brand === 'Tin&Mig' ? 'selected' : ''}>Tin&Mig</option>
-                                        <option value="Gasul" ${brand === 'Gasul' ? 'selected' : ''}>Gasul</option>
+                                <div id="editAccessoryDropdown" style="display: ${category === 'Accessories' ? 'block' : 'none'};">
+                                    <label class="block text-sm font-medium text-gray-700 mb-2">Select Accessory *</label>
+                                    <select id="editAccessorySelect" onchange="fillEditAccessoryData()" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
+                                        <option value="">Select an accessory...</option>
+                                        <option value="Regulator|450.00" ${productName === 'Regulator' ? 'selected' : ''}>Regulator - ₱450.00</option>
+                                        <option value="Burner|280.00" ${productName === 'Burner' ? 'selected' : ''}>Burner - ₱280.00</option>
+                                        <option value="Hose 1.5m|150.00" ${productName === 'Hose 1.5m' ? 'selected' : ''}>Hose 1.5m - ₱150.00</option>
+                                        <option value="Clamp|45.00" ${productName === 'Clamp' ? 'selected' : ''}>Clamp - ₱45.00</option>
+                                        <option value="Mgas Gasket|25.00" ${productName === 'Mgas Gasket' ? 'selected' : ''}>Mgas Gasket - ₱25.00</option>
+                                        <option value="SK Gasket|30.00" ${productName === 'SK Gasket' ? 'selected' : ''}>SK Gasket - ₱30.00</option>
+                                        <option value="Cup Burner|320.00" ${productName === 'Cup Burner' ? 'selected' : ''}>Cup Burner - ₱320.00</option>
+                                        <option value="Controller|180.00" ${productName === 'Controller' ? 'selected' : ''}>Controller - ₱180.00</option>
                                     </select>
                                 </div>
                             </div>
-                            <div class="grid grid-cols-2 gap-4">
+                            <div class="grid grid-cols-3 gap-4">
+                                <div>
+                                    <label class="block text-sm font-medium text-gray-700 mb-2">Brand *</label>
+                                    <select id="editProductBrand" onchange="updateEditVariantAndSizeOptions()" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
+                                        <option value="Tin&Mig Gas" ${brand === 'Tin&Mig Gas' ? 'selected' : ''}>Tin&Mig Gas</option>
+                                        <option value="Petron Gasul" ${brand === 'Petron Gasul' ? 'selected' : ''}>Petron Gasul</option>
+                                    </select>
+                                </div>
                                 <div>
                                     <label class="block text-sm font-medium text-gray-700 mb-2">Size *</label>
                                     <select id="editProductSize" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
                                         <option value="2.7kg" ${size === '2.7kg' ? 'selected' : ''}>2.7kg</option>
                                         <option value="5kg" ${size === '5kg' ? 'selected' : ''}>5kg</option>
+                                        <option value="7kg" ${size === '7kg' ? 'selected' : ''}>7kg</option>
                                         <option value="11kg" ${size === '11kg' ? 'selected' : ''}>11kg</option>
                                         <option value="22kg" ${size === '22kg' ? 'selected' : ''}>22kg</option>
                                         <option value="50kg" ${size === '50kg' ? 'selected' : ''}>50kg</option>
-                                        <option value="N/A" ${size === 'N/A' || !size ? 'selected' : ''}>N/A</option>
                                     </select>
                                 </div>
                                 <div>
-                                    <label class="block text-sm font-medium text-gray-700 mb-2">Type</label>
-                                    <input type="text" id="editProductType" value="${type}" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
+                                    <label class="block text-sm font-medium text-gray-700 mb-2">Variant Type *</label>
+                                    <select id="editProductVariantType" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
+                                        <option value="Pull-Valve" ${variantType === 'Pull-Valve' ? 'selected' : ''}>Pull-Valve</option>
+                                        <option value="Snap-on" ${variantType === 'Snap-on' ? 'selected' : ''}>Snap-on</option>
+                                    </select>
                                 </div>
                             </div>
-                            <div class="grid grid-cols-2 gap-4">
+                            <div class="grid grid-cols-1 gap-4 mb-4">
                                 <div>
                                     <label class="block text-sm font-medium text-gray-700 mb-2">Unit Price (PHP) *</label>
                                     <input type="number" id="editProductPrice" value="${price}" step="0.01" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
                                 </div>
-                                <div>
-                                    <label class="block text-sm font-medium text-gray-700 mb-2">Stock Quantity *</label>
-                                    <input type="number" id="editProductStockQuantity" value="${stockQuantity}" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
-                                </div>
                             </div>
-                            <div class="grid grid-cols-1 gap-4">
+                            <div id="editCylinderPriceFields" class="${category === 'Cylinder Tanks' ? '' : 'hidden'} grid grid-cols-2 gap-4 mb-4">
                                 <div>
-                                    <label class="block text-sm font-medium text-gray-700 mb-2">Minimum Stock *</label>
-                                    <input type="number" id="editProductMinStock" value="${minStock}" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
+                                    <label class="block text-sm font-medium text-gray-700 mb-2">Refill Price (₱)</label>
+                                    <input type="number" id="editProductRefillPrice" value="${editButton?.dataset?.refillPrice || '0'}" step="0.01" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-green-500/30">
+                                    <p class="text-xs text-gray-500 mt-1">Price for refill only transactions</p>
+                                </div>
+                                <div>
+                                    <label class="block text-sm font-medium text-gray-700 mb-2">Tank + Refill Price (₱)</label>
+                                    <input type="number" id="editProductTankRefillPrice" value="${editButton?.dataset?.tankRefillPrice || '0'}" step="0.01" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
+                                    <p class="text-xs text-gray-500 mt-1">Price for buy tank + refill transactions</p>
                                 </div>
                             </div>
                             <div>
@@ -2315,7 +2927,7 @@ if ($categoriesResult) {
                         </div>
                     </div>
                 `,
-                width: '600px',
+                width: '900px',
                 showCancelButton: true,
                 confirmButtonText: 'Save Changes',
                 cancelButtonText: 'Cancel',
@@ -2326,36 +2938,46 @@ if ($categoriesResult) {
                     confirmButton: 'rounded-xl px-6 py-2.5 text-sm font-medium',
                     cancelButton: 'rounded-xl px-6 py-2.5 text-sm font-medium'
                 },
+                didOpen: () => {
+                    // Initialize edit accessory dropdown state
+                    handleEditCategoryChange();
+                    
+                    // Add N/A options to size and variant selects for accessories
+                    const sizeSelect = document.getElementById('editProductSize');
+                    const variantSelect = document.getElementById('editProductVariantType');
+                    
+                    if (!Array.from(sizeSelect.options).some(option => option.value === 'N/A')) {
+                        const naOption = new Option('N/A', 'N/A');
+                        sizeSelect.add(naOption);
+                    }
+                    if (!Array.from(variantSelect.options).some(option => option.value === 'N/A')) {
+                        const naOption = new Option('N/A', 'N/A');
+                        variantSelect.add(naOption);
+                    }
+                },
                 preConfirm: async () => {
                     const name = document.getElementById('editProductName').value;
                     const updatedCategory = document.getElementById('editProductCategory').value;
                     const updatedBrand = document.getElementById('editProductBrand').value;
                     const updatedSize = document.getElementById('editProductSize').value;
-                    const updatedType = document.getElementById('editProductType').value;
+                    const updatedVariantType = document.getElementById('editProductVariantType').value;
                     const updatedPrice = document.getElementById('editProductPrice').value;
-                    const updatedStockQuantity = document.getElementById('editProductStockQuantity').value;
-                    const updatedMinStock = document.getElementById('editProductMinStock').value;
+                    const updatedRefillPrice = document.getElementById('editProductRefillPrice')?.value || '0';
+                    const updatedTankRefillPrice = document.getElementById('editProductTankRefillPrice')?.value || '0';
+                    const updatedStockQuantity = 0;
                     const updatedDescription = document.getElementById('editProductDescription').value;
                     const imageInput = document.getElementById('editProductImage');
                     const imageFile = imageInput.files[0];
 
-                    if (!name || !updatedCategory || !updatedBrand || !updatedSize || !updatedPrice || updatedStockQuantity === '' || !updatedMinStock) {
+                    // Required fields: name, category and price always; brand, size, variant only for non-accessories
+                    const isAccessory = updatedCategory === 'Accessories';
+                    if (!name || !updatedCategory || !updatedPrice || (!isAccessory && (!updatedBrand || !updatedSize || !updatedVariantType))) {
                         Swal.showValidationMessage('Please fill in all required fields');
                         return false;
                     }
 
                     if (parseFloat(updatedPrice) <= 0) {
                         Swal.showValidationMessage('Price must be greater than 0');
-                        return false;
-                    }
-
-                    if (parseFloat(updatedStockQuantity) < 0) {
-                        Swal.showValidationMessage('Stock quantity cannot be negative');
-                        return false;
-                    }
-
-                    if (parseFloat(updatedMinStock) < 0) {
-                        Swal.showValidationMessage('Minimum stock level cannot be negative');
                         return false;
                     }
 
@@ -2366,10 +2988,11 @@ if ($categoriesResult) {
                     formData.append('category', updatedCategory);
                     formData.append('brand', updatedBrand);
                     formData.append('size', updatedSize);
-                    formData.append('type', updatedType);
+                    formData.append('variant_type', updatedVariantType);
                     formData.append('price', updatedPrice);
+                    formData.append('refill_price', updatedRefillPrice);
+                    formData.append('tank_refill_price', updatedTankRefillPrice);
                     formData.append('stock_quantity', updatedStockQuantity);
-                    formData.append('min_stock', updatedMinStock);
                     formData.append('description', updatedDescription);
 
                     if (imageFile) {
@@ -2427,7 +3050,7 @@ if ($categoriesResult) {
 
 
         // View Product Details Modal
-        function viewProductDetails(name, category, type, price, stockQuantity, minStock, description, image, id = null, buttonElement = null) {
+        function viewProductDetails(name, category, type, price, stockQuantity, description, image, id = null, buttonElement = null) {
             Swal.fire({
                 title: 'Product Details',
                 html: `
@@ -2461,12 +3084,6 @@ if ($categoriesResult) {
                                 <div>
                                     <label class="block text-xs text-gray-500 mb-1">Stock Quantity</label>
                                     <p class="text-sm font-medium text-gray-800">${stockQuantity} units</p>
-                                </div>
-                            </div>
-                            <div class="grid grid-cols-1 gap-4">
-                                <div>
-                                    <label class="block text-xs text-gray-500 mb-1">Min Stock Level</label>
-                                    <p class="text-sm font-medium text-gray-800">${minStock} units</p>
                                 </div>
                             </div>
                         </div>
@@ -2560,7 +3177,6 @@ if ($categoriesResult) {
             const category = document.getElementById('categoryFilter')?.value.toLowerCase() || '';
             const brand = document.getElementById('brandFilter')?.value.toLowerCase() || '';
             const size = document.getElementById('sizeFilter')?.value.toLowerCase() || '';
-            const stockStatus = document.getElementById('stockFilter')?.value || '';
 
             const rows = document.querySelectorAll('#productTable tbody tr');
             rows.forEach(row => {
@@ -2572,16 +3188,6 @@ if ($categoriesResult) {
                 const rowBrand = cells[3]?.textContent.toLowerCase().trim() || '';
                 const rowSize = cells[4]?.textContent.toLowerCase().trim() || '';
 
-                // Stock status calculation
-                const stockQtyCell = cells[6];
-                const stockText = stockQtyCell?.textContent.trim() || '';
-                const stockQty = parseInt(stockText) || 0;
-                let minStock = 0;
-                const stockMatch = stockText.match(/(\d+)/);
-                if (stockMatch) {
-                    // Extract min stock from data attribute or use default
-                    minStock = parseInt(row.dataset.minStock) || 0;
-                }
 
                 let show = true;
 
@@ -2605,14 +3211,6 @@ if ($categoriesResult) {
                     show = false;
                 }
 
-                // Stock status filter
-                if (stockStatus === 'out_of_stock') {
-                    show = show && stockQty === 0;
-                } else if (stockStatus === 'low_stock') {
-                    show = show && stockQty > 0 && stockQty < minStock;
-                } else if (stockStatus === 'in_stock') {
-                    show = show && stockQty >= minStock && stockQty > 0;
-                }
 
                 row.style.display = show ? '' : 'none';
             });
@@ -2629,7 +3227,6 @@ if ($categoriesResult) {
         document.getElementById('categoryFilter')?.addEventListener('change', applyFilters);
         document.getElementById('brandFilter')?.addEventListener('change', applyFilters);
         document.getElementById('sizeFilter')?.addEventListener('change', applyFilters);
-        document.getElementById('stockFilter')?.addEventListener('change', applyFilters);
 
         // Change items per page
         function changeItemsPerPage(perPage) {

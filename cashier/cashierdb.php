@@ -1,5 +1,6 @@
 <?php
 session_start();
+date_default_timezone_set('Asia/Manila');
 
 // Check if user is logged in and is cashier
 if (!isset($_SESSION['logged_in']) || $_SESSION['logged_in'] !== true || $_SESSION['user_role'] !== 'cashier') {
@@ -14,6 +15,7 @@ require_once '../config/connect.php';
 $current_user = $_SESSION['user_id'] ?? null;
 $current_branch_id = $_SESSION['user_branch_id'] ?? null;
 $branch_info = null;
+$branch_valid = false;
 
 if ($current_branch_id) {
     $branch_query = "SELECT branch_name, branch_code FROM branches WHERE id = ?";
@@ -21,20 +23,197 @@ if ($current_branch_id) {
     $branch_stmt->bind_param("i", $current_branch_id);
     $branch_stmt->execute();
     $branch_result = $branch_stmt->get_result();
-    $branch_info = $branch_result->fetch_assoc();
+    if ($branch_result && $branch_result->num_rows > 0) {
+        $branch_info = $branch_result->fetch_assoc();
+        $branch_valid = true;
+    } else {
+        // Branch ID from session does not exist in database
+        $branch_valid = false;
+    }
+}
+
+$logged_in_branch_label = 'Not Assigned';
+if ($branch_info) {
+    $branch_name = trim((string) ($branch_info['branch_name'] ?? ''));
+    $branch_code = trim((string) ($branch_info['branch_code'] ?? ''));
+    $logged_in_branch_label = $branch_name !== '' ? $branch_name : 'Unnamed Branch';
+    if ($branch_code !== '') {
+        $logged_in_branch_label .= ' (' . $branch_code . ')';
+    }
+}
+
+$login_location_note = '';
+$login_distance = $_SESSION['login_branch_match_distance_meters'] ?? null;
+$login_accuracy = $_SESSION['login_location_accuracy_meters'] ?? null;
+if ($login_distance !== null || $login_accuracy !== null) {
+    $login_location_parts = [];
+    if ($login_distance !== null) {
+        $login_location_parts[] = 'Distance: ' . (int) $login_distance . 'm';
+    }
+    if ($login_accuracy !== null) {
+        $login_location_parts[] = 'Accuracy: ' . (int) $login_accuracy . 'm';
+    }
+    $login_location_note = implode(' | ', $login_location_parts);
+}
+
+function normalizeProductCategoryKey($category) {
+    $value = strtolower(trim((string) $category));
+    $value = str_replace(['&', '-'], ['and', '_'], $value);
+    $value = preg_replace('/[^a-z0-9]+/', '_', $value);
+    $value = trim((string) $value, '_');
+
+    if (strpos($value, 'cylinder') !== false || strpos($value, 'empty') !== false) {
+        return 'cylinder_tanks';
+    }
+    if (strpos($value, 'accessor') !== false) {
+        return 'accessories';
+    }
+
+    return $value !== '' ? $value : 'uncategorized';
+}
+
+function normalizeBrandKey($brand) {
+    $value = strtolower(trim((string) $brand));
+    $value = str_replace(['&', '-', ' '], '', $value);
+
+    if (strpos($value, 'tin') !== false && strpos($value, 'mig') !== false) {
+        return 'tinmig';
+    }
+    if (strpos($value, 'gasul') !== false || strpos($value, 'petron') !== false) {
+        return 'gasul';
+    }
+
+    return $value;
+}
+
+function cashierHasActiveTimeIn($conn, $userId) {
+    if (empty($userId)) {
+        return false;
+    }
+
+    $tableCheck = $conn->query("SHOW TABLES LIKE 'attendance'");
+    if (!$tableCheck || $tableCheck->num_rows === 0) {
+        return false;
+    }
+
+    $today = date('Y-m-d');
+    $stmt = $conn->prepare("SELECT id FROM attendance WHERE user_id = ? AND date = ? AND time_in IS NOT NULL AND time_out IS NULL ORDER BY id DESC LIMIT 1");
+    if (!$stmt) {
+        return false;
+    }
+
+    $stmt->bind_param('is', $userId, $today);
+    $stmt->execute();
+    $result = $stmt->get_result();
+    $hasActiveTimeIn = $result && $result->num_rows > 0;
+    $stmt->close();
+
+    return $hasActiveTimeIn;
+}
+
+function ensureProductCylinderColumns($conn) {
+    static $checked = false;
+
+    if ($checked) {
+        return true;
+    }
+
+    $checked = true;
+
+    $columnDefinitions = [
+        'empty_stock_quantity' => "ALTER TABLE products ADD COLUMN empty_stock_quantity INT NOT NULL DEFAULT 0 AFTER stock_quantity",
+        'filled_stock_quantity' => "ALTER TABLE products ADD COLUMN filled_stock_quantity INT NOT NULL DEFAULT 0 AFTER empty_stock_quantity",
+        'empty_min_stock' => "ALTER TABLE products ADD COLUMN empty_min_stock INT NOT NULL DEFAULT 0 AFTER filled_stock_quantity",
+        'filled_min_stock' => "ALTER TABLE products ADD COLUMN filled_min_stock INT NOT NULL DEFAULT 0 AFTER empty_min_stock",
+        'refill_price' => "ALTER TABLE products ADD COLUMN refill_price DECIMAL(10,2) NOT NULL DEFAULT 0.00 AFTER price",
+        'tank_refill_price' => "ALTER TABLE products ADD COLUMN tank_refill_price DECIMAL(10,2) NOT NULL DEFAULT 0.00 AFTER refill_price",
+    ];
+
+    foreach ($columnDefinitions as $columnName => $sql) {
+        $result = $conn->query("SHOW COLUMNS FROM products LIKE '{$columnName}'");
+        if (!$result || $result->num_rows === 0) {
+            if ($conn->query($sql) !== true) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+function ensureInventoryItemsTable($conn) {
+    $sql = "CREATE TABLE IF NOT EXISTS inventory_items (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        product_id INT NOT NULL,
+        branch_id INT NOT NULL,
+        quantity INT NOT NULL DEFAULT 0,
+        filled_quantity INT NOT NULL DEFAULT 0,
+        empty_quantity INT NOT NULL DEFAULT 0,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        UNIQUE KEY unique_product_branch (product_id, branch_id),
+        KEY idx_inventory_branch (branch_id)
+    )";
+
+    if ($conn->query($sql) !== true) {
+        return false;
+    }
+
+    $columnDefinitions = [
+        'filled_quantity' => "ALTER TABLE inventory_items ADD COLUMN filled_quantity INT NOT NULL DEFAULT 0 AFTER quantity",
+        'empty_quantity' => "ALTER TABLE inventory_items ADD COLUMN empty_quantity INT NOT NULL DEFAULT 0 AFTER filled_quantity",
+    ];
+
+    foreach ($columnDefinitions as $columnName => $alterSql) {
+        $result = $conn->query("SHOW COLUMNS FROM inventory_items LIKE '{$columnName}'");
+        if (!$result || $result->num_rows === 0) {
+            if ($conn->query($alterSql) !== true) {
+                return false;
+            }
+        }
+    }
+
+    $conn->query("
+        UPDATE inventory_items ii
+        INNER JOIN products p ON p.id = ii.product_id
+        SET
+            ii.filled_quantity = CASE
+                WHEN LOWER(p.category) LIKE '%refill%' OR LOWER(p.category) LIKE '%filled%' THEN ii.quantity
+                ELSE 0
+            END,
+            ii.empty_quantity = CASE
+                WHEN LOWER(p.category) LIKE '%cylinder%' OR LOWER(p.category) LIKE '%empty%' THEN ii.quantity
+                ELSE 0
+            END
+        WHERE ii.quantity > 0
+          AND ii.filled_quantity = 0
+          AND ii.empty_quantity = 0
+    ");
+
+    return true;
 }
 
 // Fetch products from database
 function getProducts($conn, $branch_id = null) {
     $products = [];
+    ensureProductCylinderColumns($conn);
+    ensureInventoryItemsTable($conn);
     
     if ($branch_id) {
         // Get products with inventory for current branch
-        $query = "SELECT p.*, ii.quantity as stock_quantity 
+        $query = "SELECT
+                    p.*,
+                    COALESCE(ii.quantity, 0) AS stock_quantity,
+                    COALESCE(ii.empty_quantity, p.empty_stock_quantity, 0) AS empty_stock_quantity,
+                    COALESCE(ii.filled_quantity, p.filled_stock_quantity, 0) AS filled_stock_quantity
                   FROM products p 
                   LEFT JOIN inventory_items ii ON p.id = ii.product_id AND ii.branch_id = ? 
                   ORDER BY p.name";
         $stmt = $conn->prepare($query);
+        if (!$stmt) {
+            error_log('Unable to prepare branch product lookup: ' . $conn->error);
+            return [];
+        }
         $stmt->bind_param("i", $branch_id);
     } else {
         // Get all products
@@ -42,22 +221,42 @@ function getProducts($conn, $branch_id = null) {
                   FROM products p 
                   ORDER BY p.name";
         $stmt = $conn->prepare($query);
+        if (!$stmt) {
+            error_log('Unable to prepare product lookup: ' . $conn->error);
+            return [];
+        }
     }
     
-    $stmt->execute();
+    if (!$stmt->execute()) {
+        error_log('Unable to execute product lookup: ' . $stmt->error);
+        $stmt->close();
+        return [];
+    }
+
     $result = $stmt->get_result();
     
     while ($row = $result->fetch_assoc()) {
+        $categoryKey = normalizeProductCategoryKey($row['category'] ?? '');
+        $emptyStock = (int) ($row['empty_stock_quantity'] ?? 0);
+        $filledStock = (int) ($row['filled_stock_quantity'] ?? 0);
+        $displayStock = $categoryKey === 'cylinder_tanks'
+            ? $filledStock
+            : (int) ($row['stock_quantity'] ?? 0);
+
         $products[] = [
             'id' => (int)$row['id'],
             'name' => $row['name'],
             'price' => (float)$row['price'],
-            'category' => strtolower(str_replace(' ', '_', $row['category'])),
-            'stock' => (int)($row['stock_quantity'] ?? 0),
+            'refill_price' => (float)($row['refill_price'] ?? $row['price']),
+            'tank_refill_price' => (float)($row['tank_refill_price'] ?? $row['price']),
+            'category' => $categoryKey,
+            'stock' => $displayStock,
+            'empty_stock' => $emptyStock,
+            'filled_stock' => $filledStock,
             'image' => $row['image'] ?? 'https://via.placeholder.com/150x150/3b82f6/ffffff?text=Product',
             'brand' => $row['brand'],
             'size' => $row['size'],
-            'type' => $row['type']
+            'variant_type' => $row['variant_type'] ?? ''
         ];
     }
     
@@ -67,22 +266,24 @@ function getProducts($conn, $branch_id = null) {
 // Fetch customers from database
 function getCustomers($conn) {
     $customers = [];
-    // For now, return empty array since there's no customer table
-    // In a real implementation, you would have a customers table
-    // or add customers to the users table with a 'customer' role
     
-    // Example query when customers table exists:
-    // $query = "SELECT id, name, phone, email FROM customers ORDER BY name";
-    // $result = $conn->query($query);
-    // 
-    // while ($row = $result->fetch_assoc()) {
-    //     $customers[] = [
-    //         'id' => $row['id'],
-    //         'name' => $row['name'],
-    //         'phone' => $row['phone'],
-    //         'email' => $row['email']
-    //     ];
-    // }
+    // Check if customers table exists
+    $table_check = $conn->query("SHOW TABLES LIKE 'customers'");
+    if ($table_check && $table_check->num_rows > 0) {
+        $query = "SELECT id, name, phone, address FROM customers WHERE is_active = 1 ORDER BY name";
+        $result = $conn->query($query);
+        
+        if ($result) {
+            while ($row = $result->fetch_assoc()) {
+                $customers[] = [
+                    'id' => $row['id'],
+                    'name' => $row['name'],
+                    'phone' => $row['phone'] ?? '',
+                    'address' => $row['address'] ?? ''
+                ];
+            }
+        }
+    }
     
     return $customers;
 }
@@ -114,9 +315,364 @@ function getDiscounts($conn) {
 $products = getProducts($conn, $current_branch_id);
 $customers = getCustomers($conn);
 $discounts = getDiscounts($conn);
+$has_active_time_in = cashierHasActiveTimeIn($conn, $current_user);
 
+// Updated function to generate sequential transaction ID (TXN-001, TXN-002, etc.)
 function generateTransactionId() {
-    return 'TXN-' . date('Ymd') . '-' . str_pad((string) mt_rand(1, 9999), 4, '0', STR_PAD_LEFT);
+    global $conn;
+    
+    // Ensure transactions table exists with proper structure
+    ensureTransactionTableStructure($conn);
+    
+    // Query to get the last transaction number
+    $query = "SELECT transaction_id FROM transactions 
+              WHERE transaction_id REGEXP '^TXN-[0-9]+$' 
+              ORDER BY id DESC LIMIT 1";
+    $result = $conn->query($query);
+    
+    $lastNumber = 0;
+    if ($result && $result->num_rows > 0) {
+        $lastTransaction = $result->fetch_assoc();
+        // Extract the number part from TXN-001 format
+        if (preg_match('/TXN-(\d+)/', $lastTransaction['transaction_id'], $matches)) {
+            $lastNumber = intval($matches[1]);
+        }
+    }
+    
+    // Increment the number
+    $nextNumber = $lastNumber + 1;
+    
+    // Format with leading zeros (3 digits)
+    $formattedNumber = str_pad($nextNumber, 3, '0', STR_PAD_LEFT);
+    
+    // Generate the new transaction ID
+    return 'TXN-' . $formattedNumber;
+}
+
+function ensureTransactionTableStructure($conn) {
+    $create_table = "CREATE TABLE IF NOT EXISTS transactions (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        transaction_id VARCHAR(50) UNIQUE NOT NULL,
+        customer_id INT NULL,
+        subtotal DECIMAL(10,2) DEFAULT 0,
+        discount_amount DECIMAL(10,2) DEFAULT 0,
+        total_amount DECIMAL(10,2) DEFAULT 0,
+        payment_type VARCHAR(50),
+        payment_details TEXT,
+        order_notes TEXT,
+        discount_reason VARCHAR(255),
+        payment_proof_path VARCHAR(255) DEFAULT NULL,
+        discount_id_path VARCHAR(255) DEFAULT NULL,
+        branch_id INT,
+        created_by INT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )";
+
+    if (!$conn->query($create_table)) {
+        throw new Exception('Unable to create transactions table: ' . $conn->error);
+    }
+
+    $alter_queries = [
+        "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS customer_id INT NULL AFTER transaction_id",
+        "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS subtotal DECIMAL(10,2) DEFAULT 0 AFTER customer_id",
+        "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS discount_amount DECIMAL(10,2) DEFAULT 0 AFTER subtotal",
+        "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS total_amount DECIMAL(10,2) DEFAULT 0 AFTER discount_amount",
+        "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS payment_type VARCHAR(50) DEFAULT NULL AFTER total_amount",
+        "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS payment_details TEXT DEFAULT NULL AFTER payment_type",
+        "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS order_notes TEXT DEFAULT NULL AFTER payment_details",
+        "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS discount_reason VARCHAR(255) DEFAULT NULL AFTER order_notes",
+        "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS payment_proof_path VARCHAR(255) DEFAULT NULL AFTER discount_reason",
+        "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS discount_id_path VARCHAR(255) DEFAULT NULL AFTER payment_proof_path",
+        "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS branch_id INT DEFAULT NULL AFTER discount_id_path",
+        "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS created_by INT DEFAULT NULL AFTER branch_id",
+        "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS created_at DATETIME DEFAULT CURRENT_TIMESTAMP AFTER created_by"
+    ];
+
+    foreach ($alter_queries as $sql) {
+        if (!$conn->query($sql)) {
+            throw new Exception('Unable to update transactions table: ' . $conn->error);
+        }
+    }
+}
+
+function ensureTransactionItemsTableStructure($conn) {
+    $createTable = "CREATE TABLE IF NOT EXISTS transaction_items (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        transaction_id INT NOT NULL,
+        product_id INT NOT NULL,
+        quantity INT NOT NULL,
+        price DECIMAL(10,2) NOT NULL,
+        subtotal DECIMAL(10,2) NOT NULL,
+        transaction_mode VARCHAR(50) DEFAULT NULL,
+        transaction_label VARCHAR(100) DEFAULT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )";
+
+    if (!$conn->query($createTable)) {
+        throw new Exception('Unable to create transaction_items table: ' . $conn->error);
+    }
+
+    $alterQueries = [
+        "ALTER TABLE transaction_items ADD COLUMN IF NOT EXISTS transaction_mode VARCHAR(50) DEFAULT NULL AFTER subtotal",
+        "ALTER TABLE transaction_items ADD COLUMN IF NOT EXISTS transaction_label VARCHAR(100) DEFAULT NULL AFTER transaction_mode",
+        "ALTER TABLE transaction_items ADD COLUMN IF NOT EXISTS created_at DATETIME DEFAULT CURRENT_TIMESTAMP AFTER transaction_label"
+    ];
+
+    foreach ($alterQueries as $sql) {
+        if (!$conn->query($sql)) {
+            throw new Exception('Unable to update transaction_items table: ' . $conn->error);
+        }
+    }
+}
+
+function fetchProductForPos($conn, $productId) {
+    ensureProductCylinderColumns($conn);
+
+    $stmt = $conn->prepare("SELECT id, name, category, brand, size, variant_type, price, stock_quantity, empty_stock_quantity, filled_stock_quantity FROM products WHERE id = ?");
+    if (!$stmt) {
+        throw new Exception('Unable to prepare product lookup: ' . $conn->error);
+    }
+
+    $stmt->bind_param('i', $productId);
+    $stmt->execute();
+    $product = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+
+    if (!$product) {
+        throw new Exception('Product not found.');
+    }
+
+    return $product;
+}
+
+function findMatchingCylinderProduct($conn, array $product) {
+    $brand = trim((string) ($product['brand'] ?? ''));
+    $size = trim((string) ($product['size'] ?? ''));
+    $variantType = trim((string) ($product['variant_type'] ?? ''));
+    $productId = (int) ($product['id'] ?? 0);
+
+    $stmt = $conn->prepare("
+        SELECT id, name, category, brand, size, variant_type, price
+        FROM products
+        WHERE id != ?
+          AND size = ?
+          AND variant_type = ?
+          AND (LOWER(category) LIKE '%cylinder%' OR LOWER(category) LIKE '%empty%')
+        ORDER BY id ASC
+    ");
+    if (!$stmt) {
+        throw new Exception('Unable to prepare cylinder lookup: ' . $conn->error);
+    }
+
+    $stmt->bind_param('iss', $productId, $size, $variantType);
+    $stmt->execute();
+    $result = $stmt->get_result();
+    $stmt->close();
+
+    $normalizedBrand = normalizeBrandKey($brand);
+    $fallbackMatch = null;
+
+    while ($candidate = $result->fetch_assoc()) {
+        $candidateBrand = trim((string) ($candidate['brand'] ?? ''));
+        if (normalizeBrandKey($candidateBrand) === $normalizedBrand) {
+            return $candidate;
+        }
+
+        if ($fallbackMatch === null) {
+            $fallbackMatch = $candidate;
+        }
+    }
+
+    return $fallbackMatch;
+}
+
+function ensureInventoryRowForProductBranch($conn, array $product, $branchId) {
+    ensureInventoryItemsTable($conn);
+
+    $productId = (int) ($product['id'] ?? 0);
+    $categoryKey = normalizeProductCategoryKey($product['category'] ?? '');
+    $stockQuantity = max((int) ($product['stock_quantity'] ?? 0), 0);
+    $emptyQuantity = max((int) ($product['empty_stock_quantity'] ?? 0), 0);
+    $filledQuantity = max((int) ($product['filled_stock_quantity'] ?? 0), 0);
+
+    if ($categoryKey === 'cylinder_tanks') {
+        if ($emptyQuantity === 0 && $filledQuantity === 0 && $stockQuantity > 0) {
+            $emptyQuantity = $stockQuantity;
+        }
+        $quantity = max($stockQuantity, $emptyQuantity + $filledQuantity);
+    } else {
+        $quantity = $stockQuantity;
+        $filledQuantity = 0;
+        $emptyQuantity = 0;
+    }
+
+    $stmt = $conn->prepare("
+        INSERT INTO inventory_items (product_id, branch_id, quantity, filled_quantity, empty_quantity)
+        VALUES (?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE product_id = product_id
+    ");
+    if (!$stmt) {
+        throw new Exception('Unable to prepare inventory row: ' . $conn->error);
+    }
+
+    $stmt->bind_param('iiiii', $productId, $branchId, $quantity, $filledQuantity, $emptyQuantity);
+    if (!$stmt->execute()) {
+        $error = $stmt->error;
+        $stmt->close();
+        throw new Exception('Unable to prepare inventory row: ' . $error);
+    }
+    $stmt->close();
+}
+
+function getInventoryStockForUpdate($conn, array $product, $branchId) {
+    ensureInventoryRowForProductBranch($conn, $product, $branchId);
+
+    $productId = (int) ($product['id'] ?? 0);
+    $stmt = $conn->prepare("SELECT quantity, filled_quantity, empty_quantity FROM inventory_items WHERE product_id = ? AND branch_id = ? FOR UPDATE");
+    if (!$stmt) {
+        throw new Exception('Unable to prepare inventory lock: ' . $conn->error);
+    }
+
+    $stmt->bind_param('ii', $productId, $branchId);
+    $stmt->execute();
+    $row = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+
+    return [
+        'quantity' => (int) ($row['quantity'] ?? 0),
+        'filled_quantity' => (int) ($row['filled_quantity'] ?? 0),
+        'empty_quantity' => (int) ($row['empty_quantity'] ?? 0),
+    ];
+}
+
+function adjustInventoryStock($conn, array $product, $branchId, $quantityDelta = 0, $filledDelta = 0, $emptyDelta = 0) {
+    $productId = (int) ($product['id'] ?? 0);
+    $quantityDelta = (int) $quantityDelta;
+    $filledDelta = (int) $filledDelta;
+    $emptyDelta = (int) $emptyDelta;
+
+    if ($quantityDelta === 0 && $filledDelta === 0 && $emptyDelta === 0) {
+        return;
+    }
+
+    ensureInventoryRowForProductBranch($conn, $product, $branchId);
+
+    $stmt = $conn->prepare("
+        UPDATE inventory_items
+        SET
+            quantity = GREATEST(quantity + ?, 0),
+            filled_quantity = GREATEST(filled_quantity + ?, 0),
+            empty_quantity = GREATEST(empty_quantity + ?, 0)
+        WHERE product_id = ? AND branch_id = ?
+    ");
+    if (!$stmt) {
+        throw new Exception('Unable to prepare inventory update: ' . $conn->error);
+    }
+
+    $stmt->bind_param('iiiii', $quantityDelta, $filledDelta, $emptyDelta, $productId, $branchId);
+    if (!$stmt->execute()) {
+        $error = $stmt->error;
+        $stmt->close();
+        throw new Exception('Unable to update inventory: ' . $error);
+    }
+    $stmt->close();
+}
+
+function syncProductStockQuantity($conn, $productId, $branchId) {
+    $stmt = $conn->prepare("
+        UPDATE products p
+        JOIN inventory_items ii ON ii.product_id = p.id AND ii.branch_id = ?
+        SET
+            p.stock_quantity = ii.quantity,
+            p.filled_stock_quantity = ii.filled_quantity,
+            p.empty_stock_quantity = ii.empty_quantity
+        WHERE p.id = ?
+    ");
+    if (!$stmt) {
+        throw new Exception('Unable to prepare stock sync: ' . $conn->error);
+    }
+
+    $stmt->bind_param('ii', $branchId, $productId);
+    if (!$stmt->execute()) {
+        $error = $stmt->error;
+        $stmt->close();
+        throw new Exception('Unable to sync product stock: ' . $error);
+    }
+    $stmt->close();
+}
+
+function logStockMovement($conn, $actionType, $productId, $branchId, $quantity, $remarks, $currentUser, $userName) {
+    $sourceBranchId = $actionType === 'Stock Out' ? $branchId : null;
+    $destinationBranchId = $actionType === 'Stock In' ? $branchId : null;
+
+    $stmt = $conn->prepare("
+        INSERT INTO stock_movements (action_type, product_id, source_branch_id, destination_branch_id, quantity, remarks, user_id, user_name, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())
+    ");
+    if (!$stmt) {
+        throw new Exception('Unable to prepare stock movement insert: ' . $conn->error);
+    }
+
+    $stmt->bind_param('siiiisis', $actionType, $productId, $sourceBranchId, $destinationBranchId, $quantity, $remarks, $currentUser, $userName);
+    if (!$stmt->execute()) {
+        $error = $stmt->error;
+        $stmt->close();
+        throw new Exception('Unable to save stock movement: ' . $error);
+    }
+    $stmt->close();
+}
+
+// Process add customer if submitted
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'add_customer') {
+    ob_clean();
+    header('Content-Type: application/json');
+    $response = ['success' => false, 'message' => ''];
+    
+    try {
+        $name = trim($_POST['name'] ?? '');
+        $phone = trim($_POST['phone'] ?? '');
+        $address = trim($_POST['address'] ?? '');
+        
+        if (empty($name)) {
+            throw new Exception('Customer name is required');
+        }
+        
+        // Check if customers table exists
+        $table_check = $conn->query("SHOW TABLES LIKE 'customers'");
+        if (!$table_check || $table_check->num_rows === 0) {
+            throw new Exception('Customers table does not exist');
+        }
+        
+        // Insert new customer
+        $query = "INSERT INTO customers (name, phone, address, is_active, created_at, updated_at) 
+                  VALUES (?, ?, ?, 1, NOW(), NOW())";
+        $stmt = $conn->prepare($query);
+        if (!$stmt) {
+            throw new Exception('Unable to prepare customer insert: ' . $conn->error);
+        }
+        $stmt->bind_param("sss", $name, $phone, $address);
+        
+        if (!$stmt->execute()) {
+            throw new Exception('Unable to save customer: ' . $stmt->error);
+        }
+        
+        $customer_id = $conn->insert_id;
+        
+        $response['success'] = true;
+        $response['message'] = 'Customer added successfully';
+        $response['customer'] = [
+            'id' => $customer_id,
+            'name' => $name,
+            'phone' => $phone,
+            'address' => $address
+        ];
+        
+    } catch (Exception $e) {
+        $response['message'] = 'Error adding customer: ' . $e->getMessage();
+    }
+    
+    echo json_encode($response);
+    exit();
 }
 
 // Process transaction if submitted
@@ -132,6 +688,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         if (!isset($_POST['cart']) || empty($_POST['cart'])) {
             throw new Exception('Cart is empty');
         }
+
+        if (!$branch_valid || empty($current_branch_id)) {
+            throw new Exception('Cannot complete transaction because no valid cashier branch is active.');
+        }
+
+        if (!cashierHasActiveTimeIn($conn, $current_user)) {
+            throw new Exception('You must time in before selling products.');
+        }
         
         $conn->begin_transaction();
         
@@ -142,10 +706,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         }
         
         $customer_id = !empty($_POST['customer_id']) && is_numeric($_POST['customer_id']) ? (int)$_POST['customer_id'] : null;
-        $customer_name = trim($_POST['customer_name'] ?? '');
-        if ($customer_id === null && $customer_name === '') {
-            throw new Exception('Please select a customer or choose Walk-in Customer');
+        
+        // Handle walk-in customer - create a customer record
+        if ($customer_id === null || $customer_id === 0) {
+            $customer_name = trim($_POST['customer_name'] ?? 'Walk-in Customer');
+            $customer_phone = trim($_POST['customer_phone'] ?? '');
+            $delivery_address = trim($_POST['delivery_address'] ?? '');
+            
+            // Check if customers table exists
+            $table_check = $conn->query("SHOW TABLES LIKE 'customers'");
+            if ($table_check && $table_check->num_rows > 0) {
+                // Insert walk-in customer
+                $query = "INSERT INTO customers (name, phone, address, is_active, created_at, updated_at) 
+                          VALUES (?, ?, ?, 1, NOW(), NOW())";
+                $stmt = $conn->prepare($query);
+                if ($stmt) {
+                    $stmt->bind_param("sss", $customer_name, $customer_phone, $delivery_address);
+                    if ($stmt->execute()) {
+                        $customer_id = $conn->insert_id;
+                    }
+                }
+            }
         }
+        
         $subtotal = floatval($_POST['subtotal'] ?? 0);
         $discount_amount = floatval($_POST['discount_amount'] ?? 0);
         $total_amount = floatval($_POST['total_amount'] ?? 0);
@@ -157,9 +740,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         $order_notes = $_POST['order_notes'] ?? '';
         $discount_reason = $_POST['discount_reason'] ?? '';
         
-        // Generate transaction ID
+        // Generate transaction ID using sequential format
         $transaction_id = generateTransactionId();
-        
+
+        // Determine valid branch_id for transaction (must exist in branches table)
+        $transaction_branch_id = $branch_valid ? $current_branch_id : null;
+
         // Handle file uploads
         $payment_proof_path = null;
         $discount_id_path = null;
@@ -206,90 +792,135 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
             }
         }
         
-        // Check if transactions table exists and has the correct structure
-        $table_check = $conn->query("SHOW TABLES LIKE 'transactions'");
-        if ($table_check->num_rows === 0) {
-            // Create transactions table if it doesn't exist
-            $create_table = "CREATE TABLE IF NOT EXISTS transactions (
-                id INT AUTO_INCREMENT PRIMARY KEY,
-                transaction_id VARCHAR(50) UNIQUE NOT NULL,
-                customer_id INT NULL,
-                customer_name VARCHAR(255),
-                subtotal DECIMAL(10,2) DEFAULT 0,
-                discount_amount DECIMAL(10,2) DEFAULT 0,
-                total_amount DECIMAL(10,2) DEFAULT 0,
-                payment_type VARCHAR(50),
-                payment_details TEXT,
-                order_notes TEXT,
-                discount_reason VARCHAR(255),
-                branch_id INT,
-                created_by INT,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            )";
-            $conn->query($create_table);
-        }
+        // Ensure transactions table includes all required columns for older installs.
+        ensureTransactionTableStructure($conn);
         
         // Insert transaction record
-        $trans_query = "INSERT INTO transactions (transaction_id, customer_id, customer_name, subtotal, discount_amount, total_amount, payment_type, payment_details, order_notes, discount_reason, payment_proof_path, discount_id_path, branch_id, created_by, created_at) 
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())";
+        $trans_query = "INSERT INTO transactions (transaction_id, customer_id, subtotal, discount_amount, total_amount, payment_type, payment_details, order_notes, discount_reason, payment_proof_path, discount_id_path, branch_id, created_by, created_at) 
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())";
         $trans_stmt = $conn->prepare($trans_query);
+        if (!$trans_stmt) {
+            throw new Exception('Unable to prepare transaction insert: ' . $conn->error);
+        }
         $payment_details_json = json_encode($payment_details);
-        $trans_stmt->bind_param("sisdddssssssii", $transaction_id, $customer_id, $customer_name, $subtotal, $discount_amount, $total_amount, $payment_type, $payment_details_json, $order_notes, $discount_reason, $payment_proof_path, $discount_id_path, $current_branch_id, $current_user);
-        $trans_stmt->execute();
+        $trans_stmt->bind_param("sidddssssssii", $transaction_id, $customer_id, $subtotal, $discount_amount, $total_amount, $payment_type, $payment_details_json, $order_notes, $discount_reason, $payment_proof_path, $discount_id_path, $transaction_branch_id, $current_user);
+        if (!$trans_stmt->execute()) {
+            throw new Exception('Unable to save transaction: ' . $trans_stmt->error);
+        }
         $transaction_db_id = $conn->insert_id;
         
-        // Check if transaction_items table exists
-        $table_check = $conn->query("SHOW TABLES LIKE 'transaction_items'");
-        if ($table_check->num_rows === 0) {
-            $create_table = "CREATE TABLE IF NOT EXISTS transaction_items (
-                id INT AUTO_INCREMENT PRIMARY KEY,
-                transaction_id INT NOT NULL,
-                product_id INT NOT NULL,
-                quantity INT NOT NULL,
-                price DECIMAL(10,2) NOT NULL,
-                subtotal DECIMAL(10,2) NOT NULL,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            )";
-            $conn->query($create_table);
-        }
+        ensureTransactionItemsTableStructure($conn);
         
         // Insert transaction items and update inventory
+        $user_name = trim(($_SESSION['user_first_name'] ?? '') . ' ' . ($_SESSION['user_last_name'] ?? ''));
+        if ($user_name === '') {
+            $user_name = trim((string) ($_SESSION['user_name'] ?? 'Cashier'));
+        }
+
         foreach ($cart_data as $item) {
-            $product_id = (int)$item['id'];
-            $quantity = (int)$item['quantity'];
-            $price = (float)$item['price'];
-            
-            // Insert transaction item
-            $item_query = "INSERT INTO transaction_items (transaction_id, product_id, quantity, price, subtotal) VALUES (?, ?, ?, ?, ?)";
+            $product_id = (int) ($item['id'] ?? 0);
+            $quantity = (int) ($item['quantity'] ?? 0);
+            $price = (float) ($item['price'] ?? 0);
+            $transaction_mode = trim((string) ($item['transaction_mode'] ?? ''));
+            $transaction_label = trim((string) ($item['transaction_label'] ?? ''));
+
+            if ($product_id <= 0 || $quantity <= 0) {
+                throw new Exception('Invalid cart item detected.');
+            }
+
+            $product = fetchProductForPos($conn, $product_id);
+            $movementNotes = [
+                "POS Transaction #{$transaction_id}",
+                'Product: ' . ($product['name'] ?? 'Unknown Product'),
+            ];
+
+            if (normalizeProductCategoryKey($product['category'] ?? '') === 'cylinder_tanks') {
+                if (!in_array($transaction_mode, ['refill_only', 'buy_tank_refill'], true)) {
+                    throw new Exception('Transaction type is required for cylinder items.');
+                }
+
+                $workflowLabel = $transaction_label !== ''
+                    ? $transaction_label
+                    : ($transaction_mode === 'refill_only' ? 'Refill Only' : 'Buy Tank + Refill');
+
+                $cylinderStock = getInventoryStockForUpdate($conn, $product, $current_branch_id);
+                $filledStock = (int) ($cylinderStock['filled_quantity'] ?? 0);
+
+                if ($filledStock < $quantity) {
+                    throw new Exception('Not enough filled stock for ' . $product['name'] . '.');
+                }
+
+                if ($transaction_mode === 'refill_only') {
+                    adjustInventoryStock($conn, $product, $current_branch_id, 0, -$quantity, $quantity);
+                    syncProductStockQuantity($conn, $product_id, $current_branch_id);
+                    logStockMovement(
+                        $conn,
+                        'Stock Out',
+                        $product_id,
+                        $current_branch_id,
+                        $quantity,
+                        implode(' | ', array_merge($movementNotes, ['Workflow: Refill Only', 'Filled cylinders decreased by ' . $quantity])),
+                        $current_user,
+                        $user_name
+                    );
+                    logStockMovement(
+                        $conn,
+                        'Stock In',
+                        $product_id,
+                        $current_branch_id,
+                        $quantity,
+                        implode(' | ', array_merge($movementNotes, ['Workflow: Refill Only', 'Empty cylinders increased by ' . $quantity])),
+                        $current_user,
+                        $user_name
+                    );
+                } else {
+                    adjustInventoryStock($conn, $product, $current_branch_id, -$quantity, -$quantity, 0);
+                    syncProductStockQuantity($conn, $product_id, $current_branch_id);
+                    logStockMovement(
+                        $conn,
+                        'Stock Out',
+                        $product_id,
+                        $current_branch_id,
+                        $quantity,
+                        implode(' | ', array_merge($movementNotes, ['Workflow: Buy Tank + Refill', 'Filled cylinders decreased by ' . $quantity, 'Empty cylinders unchanged'])),
+                        $current_user,
+                        $user_name
+                    );
+                }
+            } else {
+                $regularStock = getInventoryStockForUpdate($conn, $product, $current_branch_id);
+                $currentStock = (int) ($regularStock['quantity'] ?? 0);
+                if ($currentStock < $quantity) {
+                    throw new Exception('Not enough stock for ' . $product['name'] . '.');
+                }
+
+                adjustInventoryStock($conn, $product, $current_branch_id, -$quantity, 0, 0);
+                syncProductStockQuantity($conn, $product_id, $current_branch_id);
+                logStockMovement(
+                    $conn,
+                    'Stock Out',
+                    $product_id,
+                    $current_branch_id,
+                    $quantity,
+                    implode(' | ', $movementNotes),
+                    $current_user,
+                    $user_name
+                );
+            }
+
+            $storedTransactionMode = $transaction_mode !== '' ? $transaction_mode : null;
+            $storedTransactionLabel = $transaction_label !== '' ? $transaction_label : null;
+
+            $item_query = "INSERT INTO transaction_items (transaction_id, product_id, quantity, price, subtotal, transaction_mode, transaction_label) VALUES (?, ?, ?, ?, ?, ?, ?)";
             $item_stmt = $conn->prepare($item_query);
             $item_subtotal = $price * $quantity;
-            $item_stmt->bind_param("iiddd", $transaction_db_id, $product_id, $quantity, $price, $item_subtotal);
-            $item_stmt->execute();
-            
-            // Update inventory (stock out)
-            if ($current_branch_id) {
-                // Check if inventory_items table exists
-                $table_check = $conn->query("SHOW TABLES LIKE 'inventory_items'");
-                if ($table_check->num_rows > 0) {
-                    $update_inv_query = "UPDATE inventory_items SET quantity = quantity - ? WHERE product_id = ? AND branch_id = ?";
-                    $update_stmt = $conn->prepare($update_inv_query);
-                    $update_stmt->bind_param("iii", $quantity, $product_id, $current_branch_id);
-                    $update_stmt->execute();
-                }
-                
-                // Check if stock_movements table exists
-                $table_check = $conn->query("SHOW TABLES LIKE 'stock_movements'");
-                if ($table_check->num_rows > 0) {
-                    // Add stock movement record
-                    $movement_query = "INSERT INTO stock_movements (action_type, product_id, source_branch_id, quantity, remarks, user_id, user_name, created_at) 
-                                      VALUES ('Stock Out', ?, ?, ?, ?, ?, ?, NOW())";
-                    $movement_stmt = $conn->prepare($movement_query);
-                    $user_name = ($_SESSION['user_first_name'] ?? '') . ' ' . ($_SESSION['user_last_name'] ?? '');
-                    $movement_remarks = "POS Transaction #{$transaction_id}";
-                    $movement_stmt->bind_param("siisis", $product_id, $current_branch_id, $quantity, $movement_remarks, $current_user, $user_name);
-                    $movement_stmt->execute();
-                }
+            $item_stmt->bind_param("iidddss", $transaction_db_id, $product_id, $quantity, $price, $item_subtotal, $storedTransactionMode, $storedTransactionLabel);
+            if (!$item_stmt->execute()) {
+                $itemError = $item_stmt->error;
+                $item_stmt->close();
+                throw new Exception('Unable to save transaction item: ' . $itemError);
             }
+            $item_stmt->close();
         }
         
         $conn->commit();
@@ -604,8 +1235,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                     </div>
                     <div class="ml-auto flex flex-wrap items-center justify-end gap-2 lg:gap-4">
                         <div class="flex flex-wrap items-center justify-end gap-2 sm:gap-3 lg:gap-4">
-                            <div class="hidden text-xs text-gray-500 sm:block lg:text-sm">
-                                <span class="font-medium">Branch:</span> <?php echo htmlspecialchars($branch_info['branch_name'] ?? 'Not Assigned'); ?>
+                            <div class="rounded-lg border border-blue-100 bg-blue-50 px-3 py-1.5 text-xs text-blue-800 lg:text-sm">
+                                <span class="font-semibold">Logged in Branch:</span>
+                                <span><?php echo htmlspecialchars($logged_in_branch_label); ?></span>
+                                <?php if ($login_location_note !== ''): ?>
+                                    <span class="block text-[11px] text-blue-700"><?php echo htmlspecialchars($login_location_note); ?></span>
+                                <?php endif; ?>
                             </div>
                             <button id="logoutButton" class="flex items-center gap-1 whitespace-nowrap text-xs font-medium text-red-500 transition-colors hover:text-red-700 lg:text-sm">
                                 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -636,25 +1271,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                 </div>
             </div>
 
-            <!-- Category Filters -->
+            
+            <!-- Attribute Filters -->
             <div class="p-3 lg:p-4 bg-white border-b border-gray-200">
-                <div class="flex gap-2 flex-wrap overflow-x-auto pb-1 lg:pb-0">
-                    <button class="category-btn active px-3 py-1.5 lg:px-4 lg:py-2 rounded-xl text-xs lg:text-sm font-medium transition-all bg-primary-600 text-white whitespace-nowrap" data-category="all">
-                        All Products
-                    </button>
-                    <?php
-                    // Get unique categories from products
-                    $categories = [];
-                    foreach ($products as $product) {
-                        $category_name = ucwords(str_replace('_', ' ', $product['category']));
-                        $categories[$product['category']] = $category_name;
-                    }
-                    foreach ($categories as $category_key => $category_name):
-                    ?>
-                        <button class="category-btn px-3 py-1.5 lg:px-4 lg:py-2 rounded-xl text-xs lg:text-sm font-medium transition-all bg-gray-100 text-gray-700 hover:bg-gray-200 whitespace-nowrap" data-category="<?php echo htmlspecialchars($category_key); ?>">
-                            <?php echo htmlspecialchars($category_name); ?>
-                        </button>
-                    <?php endforeach; ?>
+                <div class="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                    <select id="categoryFilter" class="w-full px-3 py-2 border border-gray-300 rounded-xl text-xs lg:text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 bg-white">
+                        <option value="">All Categories</option>
+                        <option value="Cylinder Tanks">Cylinder Tanks</option>
+                        <option value="Accessories">Accessories</option>
+                    </select>
+                    <select id="brandFilter" class="w-full px-3 py-2 border border-gray-300 rounded-xl text-xs lg:text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 bg-white">
+                        <option value="">All Brands</option>
+                        <option value="Tin&Mig Gas">Tin&Mig Gas</option>
+                        <option value="Petron Gasul">Petron Gasul</option>
+                    </select>
+                    <select id="variantFilter" class="w-full px-3 py-2 border border-gray-300 rounded-xl text-xs lg:text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 bg-white">
+                        <option value="">All Variants</option>
+                    </select>
+                    <select id="sizeFilter" class="w-full px-3 py-2 border border-gray-300 rounded-xl text-xs lg:text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 bg-white">
+                        <option value="">All Sizes</option>
+                    </select>
                 </div>
             </div>
 
@@ -696,7 +1332,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                 <div class="relative">
                     <select id="customerSelect" class="w-full px-3 py-2 pr-10 border border-gray-300 rounded-xl text-xs lg:text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 appearance-none bg-white">
                         <option value="">Select Customer</option>
-                        <option value="new">+ Add New Customer</option>
                         <option value="walkin">Walk-in Customer</option>
                         <?php foreach ($customers as $customer): ?>
                             <option value="<?php echo htmlspecialchars($customer['id']); ?>" data-name="<?php echo htmlspecialchars($customer['name']); ?>" data-phone="<?php echo htmlspecialchars($customer['phone'] ?? ''); ?>">
@@ -838,8 +1473,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                                     class="w-full pl-8 pr-4 py-2 border border-gray-300 rounded-xl text-xs lg:text-sm focus:outline-none focus:ring-2 focus:ring-primary-500">
                                 <span class="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400 text-xs">₱</span>
                             </div>
-                            <input type="text" id="ewalletReference" placeholder="Reference Number (optional)" 
-                                class="w-full px-3 py-2 border border-gray-300 rounded-xl text-xs lg:text-sm focus:outline-none focus:ring-2 focus:ring-primary-500">
                         </div>
                     </div>
 
@@ -856,8 +1489,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                                     class="w-full pl-8 pr-4 py-2 border border-gray-300 rounded-xl text-xs lg:text-sm focus:outline-none focus:ring-2 focus:ring-primary-500">
                                 <span class="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400 text-xs">₱</span>
                             </div>
-                            <input type="text" id="splitEwalletRef" placeholder="E-Wallet Reference (optional)" 
-                                class="w-full px-3 py-2 border border-gray-300 rounded-xl text-xs lg:text-sm focus:outline-none focus:ring-2 focus:ring-primary-500">
                         </div>
                     </div>
 
@@ -871,10 +1502,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                                         class="w-full pl-8 pr-4 py-2 border border-gray-300 rounded-xl text-xs lg:text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 bg-white">
                                     <span class="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400 text-xs">₱</span>
                                 </div>
-                                <input type="text" id="creditCustomerName" placeholder="Customer Name (for credit record)" 
-                                    class="w-full px-3 py-2 border border-gray-300 rounded-xl text-xs lg:text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 bg-white mb-2">
-                                <textarea id="creditNotes" placeholder="Credit notes / terms (optional)" rows="2"
-                                    class="w-full px-3 py-2 border border-gray-300 rounded-xl text-xs lg:text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 resize-none bg-white"></textarea>
                             </div>
                             <div id="creditRemainingSection" class="hidden">
                                 <div class="flex justify-between text-xs">
@@ -883,22 +1510,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                                 </div>
                             </div>
                         </div>
-                    </div>
-                    
-                    <!-- Notes -->
-                    <textarea id="orderNotes" placeholder="Order notes (optional)" rows="2"
-                        class="w-full px-3 py-2 border border-gray-300 rounded-xl text-xs lg:text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 resize-none"></textarea>
-                </div>
-
-                <!-- Extras Section -->
-                <div class="space-y-2 mb-3 lg:mb-4 p-3 bg-gray-100 rounded-xl">
-                    <label class="block text-xs font-medium text-gray-700">Extras</label>
-                    <input type="text" id="paymentReference" placeholder="Payment Reference Number (optional)" 
-                        class="w-full px-3 py-2 border border-gray-300 rounded-xl text-xs lg:text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 bg-white">
-                    <div>
-                        <label class="block text-xs font-medium text-gray-600 mb-1">Upload Proof (for E-Wallet)</label>
-                        <input type="file" id="paymentProofUpload" accept="image/*" 
-                            class="w-full text-xs text-gray-500 file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-medium file:bg-green-50 file:text-green-700 hover:file:bg-green-100">
                     </div>
                 </div>
 
@@ -926,12 +1537,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     <script>
         // Dynamic Product Data from Database
         const products = <?php echo json_encode($products); ?>;
+        const cashierCanSell = <?php echo $has_active_time_in ? 'true' : 'false'; ?>;
 
         // Cart State
         let cart = [];
         let currentCategory = 'all';
         let discountType = 'percentage';
         let discountEnabled = false;
+        const cashierEndpoint = `${window.location.origin}<?php echo htmlspecialchars(implode('/', array_map('rawurlencode', explode('/', $_SERVER['SCRIPT_NAME']))), ENT_QUOTES); ?>`;
 
         // DOM Elements
         const productGrid = document.getElementById('productGrid');
@@ -941,7 +1554,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         const discountAmount = document.getElementById('discountAmount');
         const totalAmount = document.getElementById('totalAmount');
         const searchInput = document.getElementById('searchInput');
-        const categoryBtns = document.querySelectorAll('.category-btn');
         const enableDiscount = document.getElementById('enableDiscount');
         const discountSection = document.getElementById('discountSection');
         const discountTypeBtns = document.querySelectorAll('.discount-type-btn');
@@ -949,13 +1561,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         const cashPayment = document.getElementById('cashPayment');
         const ewalletProvider = document.getElementById('ewalletProvider');
         const ewalletAmount = document.getElementById('ewalletAmount');
-        const ewalletReference = document.getElementById('ewalletReference');
         const splitCash = document.getElementById('splitCash');
         const splitEwallet = document.getElementById('splitEwallet');
-        const splitEwalletRef = document.getElementById('splitEwalletRef');
         const creditDownpayment = document.getElementById('creditDownpayment');
-        const creditCustomerName = document.getElementById('creditCustomerName');
-        const creditNotes = document.getElementById('creditNotes');
         const creditRemainingSection = document.getElementById('creditRemainingSection');
         const creditRemaining = document.getElementById('creditRemaining');
         const changeSection = document.getElementById('changeSection');
@@ -980,9 +1588,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         const discountIdUpload = document.getElementById('discountIdUpload');
         const idUploadSection = document.getElementById('idUploadSection');
         const idUploadLabel = document.getElementById('idUploadLabel');
-        const paymentReference = document.getElementById('paymentReference');
-        const paymentProofUpload = document.getElementById('paymentProofUpload');
-        const orderNotes = document.getElementById('orderNotes');
+
+        function showTimeInRequiredAlert() {
+            Swal.fire({
+                icon: 'warning',
+                title: 'Time In Required',
+                text: 'Please time in first before selling products.',
+                showCancelButton: true,
+                confirmButtonText: 'Go to Time In',
+                cancelButtonText: 'Close',
+                confirmButtonColor: '#2563eb',
+                cancelButtonColor: '#6b7280'
+            }).then((result) => {
+                if (result.isConfirmed) {
+                    window.location.href = 'qrcashier.php';
+                }
+            });
+        }
 
         function formatPeso(value) {
             return `₱${Number(value || 0).toLocaleString()}`;
@@ -1023,20 +1645,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
             cashPayment.value = '';
             ewalletProvider.value = '';
             ewalletAmount.value = '';
-            ewalletReference.value = '';
             splitCash.value = '';
             splitEwallet.value = '';
-            splitEwalletRef.value = '';
             creditDownpayment.value = '';
-            creditCustomerName.value = '';
-            creditNotes.value = '';
-            orderNotes.value = '';
             discountReason.value = '';
             discountSelect.value = '';
             customDiscountValue.value = '';
             discountIdUpload.value = '';
-            paymentReference.value = '';
-            paymentProofUpload.value = '';
             enableDiscount.checked = false;
             discountEnabled = false;
             discountSection.classList.add('hidden');
@@ -1064,18 +1679,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                 split: 'Split Payment',
                 credit: 'Credit / Utang'
             }[currentPaymentType] || 'Cash';
-            const customerName = customerSelect.value === 'walkin'
-                ? 'Walk-in Customer'
-                : (customerSelect.value && customerSelect.value !== 'new' 
-                    ? (customerSelect.options[customerSelect.selectedIndex]?.text || creditCustomerName.value || 'Not specified')
-                    : (creditCustomerName.value || 'Not specified'));
+            const customerName = customerSelect.value && customerSelect.value !== 'walkin' 
+                ? (customerSelect.options[customerSelect.selectedIndex]?.text || 'Walk-in Customer')
+                : 'Walk-in Customer';
             const paidAmount = currentPaymentType === 'cash'
                 ? (parseFloat(cashPayment.value) || 0)
                 : currentPaymentType === 'ewallet'
                     ? (parseFloat(ewalletAmount.value) || 0)
                     : currentPaymentType === 'split'
                         ? (parseFloat(splitCash.value) || 0) + (parseFloat(splitEwallet.value) || 0)
-                        : (parseFloat(creditDownpayment.value) || 0);
+                        : currentPaymentType === 'credit'
+                            ? (parseFloat(creditDownpayment.value) || 0)
+                            : 0;
 
             return `
                 <div class="receipt-modal" id="receiptModal">
@@ -1090,7 +1705,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                         <div class="receipt-items">
                             ${cart.map(item => `
                                 <div class="receipt-item">
-                                    <span class="item-name">${item.name} x${item.quantity}</span>
+                                    <span class="item-name">${item.name} x${item.quantity}${item.transaction_label ? ` (${item.transaction_label})` : ''}</span>
                                     <span class="item-price">${formatPeso(item.price * item.quantity)}</span>
                                 </div>
                             `).join('')}
@@ -1104,7 +1719,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                             <p><strong>Payment Method:</strong> ${paymentLabel}</p>
                             <p><strong>Amount Paid:</strong> ${formatPeso(paidAmount)}</p>
                             ${currentPaymentType === 'credit' ? `<p><strong>Remaining Balance:</strong> ${formatPeso(Math.max(0, total - paidAmount))}</p>` : ''}
-                            ${paymentReference.value ? `<p><strong>Reference:</strong> ${paymentReference.value}</p>` : ''}
                         </div>
                         <div class="receipt-footer">Thank you for your purchase.</div>
                         <div class="receipt-actions">
@@ -1119,39 +1733,92 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
             document.getElementById('receiptModal')?.remove();
         };
 
-        // Dynamic Category Badge Colors and Labels
-        const categoryColors = <?php 
-        $colors = [];
-        $labels = [];
-        foreach ($categories as $category_key => $category_name) {
-            // Assign colors dynamically
-            $color_options = [
-                'bg-blue-100 text-blue-700',
-                'bg-green-100 text-green-700', 
-                'bg-amber-100 text-amber-700',
-                'bg-purple-100 text-purple-700',
-                'bg-red-100 text-red-700',
-                'bg-indigo-100 text-indigo-700'
-            ];
-            $colors[$category_key] = $color_options[array_rand($color_options)];
-            $labels[$category_key] = $category_name;
-        }
-        echo json_encode($colors);
-        ?>;
+        // Category Badge Colors and Labels
+        const categoryColors = {
+            all: 'bg-gray-100 text-gray-700',
+            cylinder_tanks: 'bg-blue-100 text-blue-700',
+            accessories: 'bg-amber-100 text-amber-700'
+        };
         
-        const categoryLabels = <?php echo json_encode($labels); ?>;
+        const categoryLabels = {
+            all: 'All Products',
+            cylinder_tanks: 'Cylinder Tanks',
+            accessories: 'Accessories'
+        };
+
+        const transactionModeLabels = {
+            refill_only: 'Refill Only',
+            buy_tank_refill: 'Buy Tank + Refill'
+        };
+
+        const brandFilter = document.getElementById('brandFilter');
+        const variantFilter = document.getElementById('variantFilter');
+        const sizeFilter = document.getElementById('sizeFilter');
+        const categoryFilter = document.getElementById('categoryFilter');
+
+        function updateVariantAndSizeFilters() {
+            const brand = brandFilter.value;
+            variantFilter.innerHTML = '<option value="">All Variants</option>';
+            sizeFilter.innerHTML = '<option value="">All Sizes</option>';
+
+            if (brand === 'Tin&Mig Gas') {
+                variantFilter.innerHTML += '<option value="Pull-Valve">Pull-Valve</option>';
+                sizeFilter.innerHTML += '<option value="50kg">50kg</option>';
+                sizeFilter.innerHTML += '<option value="22kg">22kg</option>';
+                sizeFilter.innerHTML += '<option value="11kg">11kg</option>';
+                sizeFilter.innerHTML += '<option value="5kg">5kg</option>';
+                sizeFilter.innerHTML += '<option value="2.7kg">2.7kg</option>';
+            } else if (brand === 'Petron Gasul') {
+                variantFilter.innerHTML += '<option value="Pull-Valve">Pull-Valve</option>';
+                variantFilter.innerHTML += '<option value="Snap-on">Snap-on</option>';
+                sizeFilter.innerHTML += '<option value="11kg">11kg</option>';
+                sizeFilter.innerHTML += '<option value="7kg">7kg</option>';
+                sizeFilter.innerHTML += '<option value="2.7kg">2.7kg</option>';
+            } else {
+                // No brand selected: allow all sizes/variants based on your rules
+                variantFilter.innerHTML += '<option value="Pull-Valve">Pull-Valve</option>';
+                variantFilter.innerHTML += '<option value="Snap-on">Snap-on</option>';
+
+                sizeFilter.innerHTML += '<option value="2.7kg">2.7kg</option>';
+                sizeFilter.innerHTML += '<option value="5kg">5kg</option>';
+                sizeFilter.innerHTML += '<option value="7kg">7kg</option>';
+                sizeFilter.innerHTML += '<option value="11kg">11kg</option>';
+                sizeFilter.innerHTML += '<option value="22kg">22kg</option>';
+                sizeFilter.innerHTML += '<option value="50kg">50kg</option>';
+            }
+        }
 
         // Render Products
         function renderProducts(filter = 'all', search = '') {
+            const selectedCategory = categoryFilter.value;
+            const selectedBrand = brandFilter.value;
+            const selectedVariant = variantFilter.value;
+            const selectedSize = sizeFilter.value;
+
             let filtered = products;
-            
-            if (filter !== 'all') {
-                filtered = filtered.filter(p => p.category === filter);
+
+            const categoryKey = selectedCategory || filter;
+            if (categoryKey && categoryKey !== 'all') {
+                // Normalize the filter category to match the stored normalized category
+                const normalizedCategory = normalizeProductCategoryKey(categoryKey);
+                filtered = filtered.filter(p => p.category === normalizedCategory);
+            }
+
+            if (selectedBrand) {
+                filtered = filtered.filter(p => (p.brand || '') === selectedBrand);
+            }
+
+            if (selectedVariant) {
+                filtered = filtered.filter(p => (p.variant_type || '') === selectedVariant);
+            }
+
+            if (selectedSize) {
+                filtered = filtered.filter(p => (p.size || '') === selectedSize);
             }
             
             if (search) {
-                filtered = filtered.filter(p => 
-                    p.name.toLowerCase().includes(search.toLowerCase())
+                filtered = filtered.filter(p =>
+                    (p.name || '').toLowerCase().includes(search.toLowerCase())
                 );
             }
 
@@ -1159,7 +1826,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                 const isOutOfStock = product.stock === 0;
                 const isLowStock = product.stock > 0 && product.stock <= 10;
                 const stockClass = isOutOfStock ? 'bg-red-100 text-red-700' : isLowStock ? 'bg-amber-100 text-amber-700' : 'bg-green-100 text-green-700';
-                const stockText = isOutOfStock ? 'Out of Stock' : `${product.stock} in stock`;
+                const stockText = product.category === 'cylinder_tanks'
+                    ? `Filled: ${product.filled_stock || 0} | Empty: ${product.empty_stock || 0}`
+                    : (isOutOfStock ? 'Out of Stock' : `${product.stock} in stock`);
                 
                 return `
                 <div class="bg-white rounded-2xl shadow-sm hover:shadow-md transition-all border border-gray-100 overflow-hidden group ${isOutOfStock ? 'opacity-60' : ''}">
@@ -1172,6 +1841,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                     </div>
                     <div class="p-3">
                         <h3 class="font-semibold text-gray-800 text-sm mb-1 truncate">${product.name}</h3>
+                        <p class="text-xs text-gray-500 mb-2">${[product.brand, product.variant_type, product.size].filter(v => v && v !== 'N/A').join(' | ') || '-'}</p>
                         <p class="text-primary-600 font-bold text-lg">₱${product.price.toLocaleString()}</p>
                         <div class="flex items-center justify-between mt-2">
                             <span class="text-xs font-medium px-2 py-1 rounded-lg ${stockClass}">${stockText}</span>
@@ -1189,35 +1859,321 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
             }).join('');
         }
 
-        // Add to Cart
-        window.addToCart = function(productId) {
-            const product = products.find(p => p.id === productId);
-            const existingItem = cart.find(item => item.id === productId);
+        function getCartItemKey(product, transactionMode = '') {
+            return `${product.id}::${transactionMode || 'default'}`;
+        }
+
+        function isRefillProduct(product) {
+            // Refill only category removed - all cylinder transactions use Cylinder Tanks
+            return false;
+        }
+
+        function normalizeBrandForMatch(brand) {
+            const value = String(brand || '').toLowerCase().replace(/[&\-\s]/g, '');
+            if (value.includes('tin') && value.includes('mig')) return 'tinmig';
+            if (value.includes('gasul') || value.includes('petron')) return 'gasul';
+            return value;
+        }
+
+        function normalizeProductCategoryKey(category) {
+            if (!category) return '';
+            let value = String(category).toLowerCase().trim();
+            value = value.replace(/[&-]/g, (match) => match === '&' ? 'and' : '_');
+            value = value.replace(/[^a-z0-9]+/g, '_');
+            value = value.replace(/^_+|_+$/g, '');
+
+            if (value.indexOf('cylinder') !== -1 || value.indexOf('empty') !== -1) {
+                return 'cylinder_tanks';
+            }
+            if (value.indexOf('accessor') !== -1) {
+                return 'accessories';
+            }
+
+            return value !== '' ? value : 'uncategorized';
+        }
+
+        function hasMatchingCylinderProduct(product) {
+            if (!product) return false;
+
+            return products.some(candidate => {
+                if (candidate.id === product.id) return false;
+                if (String(candidate.category || '') !== 'cylinder_tanks') return false;
+                if (String(candidate.size || '') !== String(product.size || '')) return false;
+                if (String(candidate.variant_type || '') !== String(product.variant_type || '')) return false;
+
+                return normalizeBrandForMatch(candidate.brand) === normalizeBrandForMatch(product.brand);
+            });
+        }
+
+        // Create matching cylinder product automatically
+        window.createMatchingCylinderProduct = async function(refillProductId) {
+            const refillProduct = products.find(p => p.id === refillProductId);
+            if (!refillProduct) {
+                Swal.fire('Error', 'Refill product not found', 'error');
+                return;
+            }
+
+            const result = await Swal.fire({
+                title: 'Create Matching Cylinder Product',
+                html: `
+                    <div class="text-left space-y-3">
+                        <div class="bg-blue-50 border border-blue-200 rounded-lg p-3">
+                            <p class="text-sm font-medium text-blue-800 mb-2">This will create:</p>
+                            <p class="text-xs text-blue-700"><strong>Product Name:</strong> ${refillProduct.size} LPG Cylinder</p>
+                            <p class="text-xs text-blue-700"><strong>Category:</strong> Cylinder Tanks</p>
+                            <p class="text-xs text-blue-700"><strong>Brand:</strong> ${refillProduct.brand}</p>
+                            <p class="text-xs text-blue-700"><strong>Size:</strong> ${refillProduct.size}</p>
+                            <p class="text-xs text-blue-700"><strong>Variant:</strong> ${refillProduct.variant_type}</p>
+                        </div>
+                        <div class="space-y-2">
+                            <label class="block text-sm font-medium text-gray-700">Cylinder Tank Price (₱)</label>
+                            <input type="number" id="cylinderPrice" class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm" value="1500" step="0.01" min="0">
+                            <p class="text-xs text-gray-500">Set the price for the empty cylinder tank</p>
+                        </div>
+                        <div class="space-y-2">
+                            <label class="block text-sm font-medium text-gray-700">Initial Stock Quantity</label>
+                            <input type="number" id="cylinderStock" class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm" value="50" min="0">
+                            <p class="text-xs text-gray-500">Initial stock for the cylinder tank</p>
+                        </div>
+                    </div>
+                `,
+                showCancelButton: true,
+                confirmButtonText: 'Create Product',
+                confirmButtonColor: '#10b981',
+                cancelButtonColor: '#6b7280',
+                preConfirm: () => {
+                    const price = document.getElementById('cylinderPrice').value;
+                    const stock = document.getElementById('cylinderStock').value;
+                    
+                    if (!price || price <= 0) {
+                        Swal.showValidationMessage('Please enter a valid price');
+                        return false;
+                    }
+                    
+                    if (!stock || stock < 0) {
+                        Swal.showValidationMessage('Please enter a valid stock quantity');
+                        return false;
+                    }
+                    
+                    return { price: parseFloat(price), stock: parseInt(stock) };
+                }
+            });
+
+            if (result.isConfirmed) {
+                try {
+                    const response = await fetch('../admin/inventory.php', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/x-www-form-urlencoded',
+                            'Accept': 'application/json',
+                        },
+                        body: new URLSearchParams({
+                            action: 'add_product',
+                            name: `${refillProduct.size} LPG Cylinder`,
+                            category: 'Cylinder Tanks',
+                            brand: refillProduct.brand,
+                            size: refillProduct.size,
+                            variant_type: refillProduct.variant_type,
+                            price: result.value.price,
+                            stock_quantity: result.value.stock,
+                            description: `Matching cylinder tank for ${refillProduct.name}`,
+                            auto_create: 'true'
+                        })
+                    });
+
+                    const rawResponse = await response.text();
+                    let data;
+
+                    try {
+                        data = JSON.parse(rawResponse);
+                    } catch (parseError) {
+                        throw new Error(rawResponse.slice(0, 200) || 'Invalid JSON response from product endpoint.');
+                    }
+                    
+                    if (data.success) {
+                        const createdProduct = data.product || {
+                            id: Date.now(),
+                            name: `${refillProduct.size} LPG Cylinder`,
+                            price: result.value.price,
+                            category: 'cylinder_tanks',
+                            stock: result.value.stock,
+                            image: 'https://via.placeholder.com/150x150/3b82f6/ffffff?text=Product',
+                            brand: refillProduct.brand,
+                            size: refillProduct.size,
+                            variant_type: refillProduct.variant_type
+                        };
+
+                        products.push(createdProduct);
+                        updateVariantAndSizeFilters();
+                        renderProducts(currentCategory, searchInput.value);
+                        
+                        Swal.fire({
+                            icon: 'success',
+                            title: 'Product Created!',
+                            html: `
+                                <div class="text-left">
+                                    <p class="text-sm text-gray-700 mb-2">Matching cylinder product has been created successfully!</p>
+                                    <p class="text-xs text-gray-600">You can now use "Refill Only" transaction type.</p>
+                                </div>
+                            `,
+                            timer: 2000,
+                            showConfirmButton: false
+                        }).then(() => {
+                            // Retry adding to cart with refill only
+                            addToCart(refillProductId);
+                        });
+                    } else {
+                        Swal.fire('Error', data.message || 'Failed to create product', 'error');
+                    }
+                } catch (error) {
+                    Swal.fire('Error', 'Failed to create product: ' + error.message, 'error');
+                }
+            }
+        };
+
+        function addResolvedProductToCart(product, transactionMode = '') {
+            const cartKey = getCartItemKey(product, transactionMode);
+            const existingItem = cart.find(item => item.cart_key === cartKey);
+
+            // Determine the correct price based on transaction mode
+            let itemPrice = product.price;
+            if (transactionMode === 'refill_only') {
+                itemPrice = product.refill_price || product.price;
+            } else if (transactionMode === 'buy_tank_refill') {
+                itemPrice = product.tank_refill_price || product.price;
+            }
 
             if (existingItem) {
                 existingItem.quantity++;
             } else {
-                cart.push({ ...product, quantity: 1 });
+                cart.push({
+                    ...product,
+                    price: itemPrice,
+                    quantity: 1,
+                    cart_key: cartKey,
+                    transaction_mode: transactionMode,
+                    transaction_label: transactionModeLabels[transactionMode] || ''
+                });
             }
 
             renderCart();
+        }
+
+        // Add to Cart
+        window.addToCart = function(productId) {
+            if (!cashierCanSell) {
+                showTimeInRequiredAlert();
+                return;
+            }
+
+            const product = products.find(p => p.id === productId);
+            if (!product) {
+                console.log('Product not found for ID:', productId);
+                return;
+            }
+
+            console.log('Adding to cart - Product:', product);
+            console.log('Category:', product.category);
+
+            // Non-cylinder products add directly to cart
+            if (String(product.category || '') !== 'cylinder_tanks') {
+                console.log('Not a cylinder product, adding directly to cart');
+                addResolvedProductToCart(product);
+                return;
+            }
+
+            const refillPrice = product.refill_price || product.price;
+                const tankRefillPrice = product.tank_refill_price || product.price;
+
+                Swal.fire({
+                    title: '🛢️ Select Transaction Type',
+                    html: `
+                    <div class="space-y-4 text-left">
+                        <div class="rounded-xl border border-blue-200 bg-blue-50 p-3">
+                            <p class="text-sm font-semibold text-blue-800">${product.name}</p>
+                            <p class="text-xs text-blue-600">${[product.brand, product.variant_type, product.size].filter(v => v && v !== 'N/A').join(' | ') || '-'}</p>
+                            <p class="text-xs text-blue-600 mt-1">Filled: ${product.filled_stock || 0} | Empty: ${product.empty_stock || 0}</p>
+                        </div>
+
+                        <div class="space-y-3">
+                            <label class="block text-sm font-bold text-gray-700 uppercase tracking-wide">Transaction Type</label>
+
+                            <!-- Option A: Refill Only -->
+                            <label class="flex items-start gap-3 p-3 rounded-xl border-2 border-gray-200 hover:border-green-400 cursor-pointer transition-all">
+                                <input type="radio" name="transactionMode" value="refill_only" class="mt-1 w-4 h-4 text-green-600 focus:ring-green-500">
+                                <div class="flex-1">
+                                    <div class="flex items-center justify-between">
+                                        <div class="flex items-center gap-2">
+                                            <span class="bg-green-100 text-green-700 px-2 py-0.5 rounded text-xs font-bold">A</span>
+                                            <span class="font-semibold text-gray-800">Refill Only</span>
+                                        </div>
+                                        <span class="font-bold text-green-600">₱${refillPrice.toFixed(2)}</span>
+                                    </div>
+                                    <p class="text-xs text-gray-500 mt-1">Customer provides empty tank</p>
+                                    <div class="flex gap-2 mt-2 text-xs">
+                                        <span class="text-red-600 font-medium">Filled ↓ 1</span>
+                                        <span class="text-gray-400">|</span>
+                                        <span class="text-green-600 font-medium">Empty ↑ 1</span>
+                                    </div>
+                                </div>
+                            </label>
+
+                            <!-- Option B: Buy Tank + Refill -->
+                            <label class="flex items-start gap-3 p-3 rounded-xl border-2 border-gray-200 hover:border-blue-400 cursor-pointer transition-all">
+                                <input type="radio" name="transactionMode" value="buy_tank_refill" class="mt-1 w-4 h-4 text-blue-600 focus:ring-blue-500">
+                                <div class="flex-1">
+                                    <div class="flex items-center justify-between">
+                                        <div class="flex items-center gap-2">
+                                            <span class="bg-blue-100 text-blue-700 px-2 py-0.5 rounded text-xs font-bold">B</span>
+                                            <span class="font-semibold text-gray-800">Buy Tank + Refill</span>
+                                        </div>
+                                        <span class="font-bold text-blue-600">₱${tankRefillPrice.toFixed(2)}</span>
+                                    </div>
+                                    <p class="text-xs text-gray-500 mt-1">Customer does not own tank</p>
+                                    <div class="flex gap-2 mt-2 text-xs">
+                                        <span class="text-red-600 font-medium">Filled ↓ 1</span>
+                                        <span class="text-gray-400">|</span>
+                                        <span class="text-gray-500 font-medium">Empty unchanged</span>
+                                    </div>
+                                </div>
+                            </label>
+                        </div>
+                    </div>
+                `,
+                showCancelButton: true,
+                confirmButtonText: 'Add to Cart',
+                confirmButtonColor: '#2563eb',
+                cancelButtonColor: '#6b7280',
+                preConfirm: () => {
+                    const selectedMode = document.querySelector('input[name="transactionMode"]:checked');
+                    if (!selectedMode) {
+                        Swal.showValidationMessage('Please select a transaction type (A or B).');
+                        return false;
+                    }
+                    return selectedMode.value;
+                }
+            }).then((result) => {
+                if (result.isConfirmed) {
+                    addResolvedProductToCart(product, result.value);
+                }
+            });
         };
 
         // Update Quantity
-        window.updateQuantity = function(productId, change) {
-            const item = cart.find(item => item.id === productId);
+        window.updateQuantity = function(cartKey, change) {
+            const item = cart.find(entry => entry.cart_key === cartKey);
             if (item) {
                 item.quantity += change;
                 if (item.quantity <= 0) {
-                    cart = cart.filter(i => i.id !== productId);
+                    cart = cart.filter(entry => entry.cart_key !== cartKey);
                 }
             }
             renderCart();
         };
 
         // Remove from Cart
-        window.removeFromCart = function(productId) {
-            cart = cart.filter(item => item.id !== productId);
+        window.removeFromCart = function(cartKey) {
+            cart = cart.filter(item => item.cart_key !== cartKey);
             renderCart();
         };
 
@@ -1241,8 +2197,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
             cartItems.innerHTML = cart.map(item => `
                 <div class="bg-white p-3 rounded-xl border border-gray-200 shadow-sm">
                     <div class="flex justify-between items-start mb-2">
-                        <h4 class="font-medium text-gray-800 text-sm flex-1">${item.name}</h4>
-                        <button onclick="removeFromCart(${item.id})" class="text-red-400 hover:text-red-600 ml-2">
+                        <div class="flex-1 pr-2">
+                            <h4 class="font-medium text-gray-800 text-sm">${item.name}</h4>
+                            <p class="mt-1 text-[11px] text-gray-500">${[item.brand, item.variant_type, item.size].filter(v => v && v !== 'N/A').join(' | ') || '-'}</p>
+                            ${item.transaction_label ? `<p class="mt-1 inline-flex rounded-full bg-blue-50 px-2 py-1 text-[11px] font-medium text-blue-700">${item.transaction_label}</p>` : ''}
+                        </div>
+                        <button onclick="removeFromCart('${item.cart_key}')" class="text-red-400 hover:text-red-600 ml-2">
                             <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
                             </svg>
@@ -1250,12 +2210,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                     </div>
                     <div class="flex justify-between items-center">
                         <div class="flex items-center gap-2">
-                            <button onclick="updateQuantity(${item.id}, -1)" 
+                            <button onclick="updateQuantity('${item.cart_key}', -1)" 
                                 class="w-7 h-7 rounded-lg bg-gray-100 hover:bg-gray-200 flex items-center justify-center text-gray-600 font-medium transition-all">
                                 -
                             </button>
                             <span class="w-8 text-center font-medium text-gray-800">${item.quantity}</span>
-                            <button onclick="updateQuantity(${item.id}, 1)" 
+                            <button onclick="updateQuantity('${item.cart_key}', 1)" 
                                 class="w-7 h-7 rounded-lg bg-gray-100 hover:bg-gray-200 flex items-center justify-center text-gray-600 font-medium transition-all">
                                 +
                             </button>
@@ -1306,7 +2266,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
             document.getElementById('ewalletPaymentSection').classList.toggle('hidden', type !== 'ewallet');
             document.getElementById('splitPaymentSection').classList.toggle('hidden', type !== 'split');
             document.getElementById('creditPaymentSection').classList.toggle('hidden', type !== 'credit');
-
             // Hide change section for credit payments
             if (type === 'credit') {
                 changeSection.classList.add('hidden');
@@ -1352,24 +2311,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
             renderProducts(currentCategory, e.target.value);
         });
 
-        categoryBtns.forEach(btn => {
-            btn.addEventListener('click', () => {
-                categoryBtns.forEach(b => {
-                    b.classList.remove('bg-primary-600', 'text-white');
-                    b.classList.add('bg-gray-100', 'text-gray-700');
-                });
-                btn.classList.remove('bg-gray-100', 'text-gray-700');
-                btn.classList.add('bg-primary-600', 'text-white');
-                currentCategory = btn.dataset.category;
-                renderProducts(currentCategory, searchInput.value);
-            });
+        brandFilter.addEventListener('change', () => {
+            updateVariantAndSizeFilters();
+            renderProducts(currentCategory, searchInput.value);
         });
+        categoryFilter.addEventListener('change', () => {
+            const selected = categoryFilter.value;
+            currentCategory = selected || 'all';
+            renderProducts(currentCategory, searchInput.value);
+        });
+        variantFilter.addEventListener('change', () => {
+            renderProducts(currentCategory, searchInput.value);
+        });
+        sizeFilter.addEventListener('change', () => {
+            renderProducts(currentCategory, searchInput.value);
+        });
+
+        updateVariantAndSizeFilters();
 
         enableDiscount.addEventListener('change', (e) => {
             discountEnabled = e.target.checked;
             discountSection.classList.toggle('hidden', !discountEnabled);
             if (!discountEnabled) {
                 discountSelect.value = '';
+                discountIdUpload.value = '';
                 customDiscountInput.classList.add('hidden');
                 idUploadSection.classList.add('hidden');
             }
@@ -1383,6 +2348,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
             const value = e.target.value;
             customDiscountInput.classList.add('hidden');
             idUploadSection.classList.add('hidden');
+            discountIdUpload.value = '';
             
             if (value === 'custom') {
                 customDiscountInput.classList.remove('hidden');
@@ -1398,6 +2364,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
             }
             updateTotals();
         });
+
+        function getRequiredDiscountIdType() {
+            if (!discountEnabled || !discountSelect.value || discountSelect.value === 'custom') {
+                return '';
+            }
+
+            const selectedOption = discountSelect.options[discountSelect.selectedIndex];
+            if (!selectedOption || selectedOption.dataset.requiresId !== '1') {
+                return '';
+            }
+
+            return (selectedOption.dataset.idType || 'Discount').trim();
+        }
         
         // Handle custom discount type buttons
         document.querySelectorAll('#customDiscountInput .discount-type-btn').forEach(btn => {
@@ -1416,9 +2395,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         
         customDiscountValue.addEventListener('input', updateTotals);
 
+        let customCustomerData = null;
+
         // Customer Selection
         customerSelect?.addEventListener('change', (e) => {
-            if (e.target.value === 'new') {
+            if (e.target.value === 'walkin') {
                 // Show Add New Customer modal
                 Swal.fire({
                     title: 'Add New Customer',
@@ -1433,8 +2414,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                                 <input type="tel" id="newCustomerPhone" class="w-full px-3 py-2 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-primary-500" placeholder="Enter phone number">
                             </div>
                             <div>
-                                <label class="block text-sm font-medium text-gray-700 mb-1">Email (Optional)</label>
-                                <input type="email" id="newCustomerEmail" class="w-full px-3 py-2 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-primary-500" placeholder="Enter email address">
+                                <label class="block text-sm font-medium text-gray-700 mb-1">Address</label>
+                                <input type="text" id="newCustomerAddress" class="w-full px-3 py-2 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-primary-500" placeholder="Enter home address">
                             </div>
                         </div>
                     `,
@@ -1451,32 +2432,72 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                     preConfirm: () => {
                         const name = document.getElementById('newCustomerName').value.trim();
                         const phone = document.getElementById('newCustomerPhone').value.trim();
+                        const address = document.getElementById('newCustomerAddress').value.trim();
                         if (!name) {
                             Swal.showValidationMessage('Please enter customer name');
                             return false;
                         }
-                        return { name, phone, email: document.getElementById('newCustomerEmail').value.trim() };
+                        return { name, phone, address };
                     }
                 }).then((result) => {
                     if (result.isConfirmed) {
-                        // Add new customer option to dropdown
-                        const newOption = document.createElement('option');
-                        newOption.value = result.value.name;
-                        newOption.textContent = result.value.name;
-                        customerSelect.insertBefore(newOption, customerSelect.querySelector('option[value="new"]'));
-                        customerSelect.value = result.value.name;
-                        Swal.fire({
-                            icon: 'success',
-                            title: 'Customer Added!',
-                            text: `${result.value.name} has been added.`,
-                            confirmButtonColor: '#2563eb',
-                            customClass: { popup: 'rounded-2xl' }
+                        // Send customer data to server
+                        const formData = new FormData();
+                        formData.append('action', 'add_customer');
+                        formData.append('name', result.value.name);
+                        formData.append('phone', result.value.phone);
+                        formData.append('address', result.value.address);
+
+                        fetch(cashierEndpoint, {
+                            method: 'POST',
+                            body: formData
+                        })
+                        .then(response => response.json())
+                        .then(data => {
+                            if (data.success) {
+                                // Add new customer option to dropdown
+                                const newOption = document.createElement('option');
+                                newOption.value = data.customer.id;
+                                newOption.textContent = data.customer.name;
+                                newOption.dataset.name = data.customer.name;
+                                newOption.dataset.phone = data.customer.phone;
+                                customerSelect.insertBefore(newOption, customerSelect.querySelector('option[value="walkin"]'));
+                                customerSelect.value = data.customer.id;
+                                customCustomerData = data.customer;
+                                Swal.fire({
+                                    icon: 'success',
+                                    title: 'Customer Added!',
+                                    text: `${data.customer.name} has been saved to the database.`,
+                                    confirmButtonColor: '#2563eb',
+                                    customClass: { popup: 'rounded-2xl' }
+                                });
+                            } else {
+                                Swal.fire({
+                                    icon: 'error',
+                                    title: 'Error',
+                                    text: data.message,
+                                    confirmButtonColor: '#dc2626'
+                                });
+                                customerSelect.value = '';
+                            }
+                        })
+                        .catch(error => {
+                            Swal.fire({
+                                icon: 'error',
+                                title: 'Error',
+                                text: 'Failed to add customer. Please try again.',
+                                confirmButtonColor: '#dc2626'
+                            });
+                            customerSelect.value = '';
                         });
                     } else {
                         // Reset to empty if cancelled
+                        customCustomerData = null;
                         customerSelect.value = '';
                     }
                 });
+            } else {
+                customCustomerData = null;
             }
         });
 
@@ -1503,6 +2524,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         });
 
         completeTransaction.addEventListener('click', () => {
+            if (!cashierCanSell) {
+                showTimeInRequiredAlert();
+                return;
+            }
+
             if (cart.length === 0) {
                 Swal.fire({
                     icon: 'warning',
@@ -1513,11 +2539,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                 return;
             }
 
-            if (!customerSelect.value) {
+            if (!customerSelect.value || customerSelect.value === 'walkin') {
                 Swal.fire({
                     icon: 'warning',
                     title: 'Customer Required',
-                    text: 'Please select a customer or choose Walk-in Customer.',
+                    text: 'Please select a customer or add a walk-in customer before completing the transaction.',
+                    confirmButtonColor: '#2563eb'
+                });
+                return;
+            }
+
+            const selectedCustomerOption = customerSelect.options[customerSelect.selectedIndex] || null;
+            const selectedCustomerName = (selectedCustomerOption?.text || '').trim();
+            const requiredDiscountIdType = getRequiredDiscountIdType();
+
+            if (requiredDiscountIdType && !discountIdUpload.files[0]) {
+                Swal.fire({
+                    icon: 'warning',
+                    title: `${requiredDiscountIdType} ID Required`,
+                    text: `Please upload ${requiredDiscountIdType} ID before completing the transaction.`,
                     confirmButtonColor: '#2563eb'
                 });
                 return;
@@ -1537,8 +2577,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                 isValidPayment = ewalletAmountVal >= total;
                 paymentDetails = { 
                     provider: ewalletProvider.value,
-                    amount: ewalletAmountVal,
-                    reference: ewalletReference.value
+                    amount: ewalletAmountVal
                 };
             } else if (currentPaymentType === 'split') {
                 const splitCashAmount = parseFloat(splitCash.value) || 0;
@@ -1547,16 +2586,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                 isValidPayment = totalPaid >= total;
                 paymentDetails = { 
                     cash: splitCashAmount,
-                    ewallet: splitEwalletAmount,
-                    reference: splitEwalletRef.value
+                    ewallet: splitEwalletAmount
                 };
             } else if (currentPaymentType === 'credit') {
                 const downpayment = parseFloat(creditDownpayment.value) || 0;
                 isValidPayment = true; // Credit is always valid
                 paymentDetails = { 
                     downpayment: downpayment,
-                    customer_name: creditCustomerName.value,
-                    notes: creditNotes.value,
+                    customer_name: selectedCustomerName,
+                    notes: '',
                     remaining_balance: Math.max(0, total - downpayment)
                 };
             }
@@ -1585,35 +2623,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
             const formData = new FormData();
             formData.append('action', 'complete_transaction');
             formData.append('cart', JSON.stringify(cart));
-            formData.append('customer_id', customerSelect.value && customerSelect.value !== 'new' && customerSelect.value !== 'walkin' ? customerSelect.value : '');
-            formData.append('customer_name', customerSelect.value === 'walkin' ? 'Walk-in Customer' : (customerSelect.options[customerSelect.selectedIndex]?.text || creditCustomerName.value || ''));
+            formData.append('customer_id', customerSelect.value && customerSelect.value !== 'walkin' ? customerSelect.value : '');
+            const customerName = selectedCustomerName || 'Walk-in Customer';
+
+            formData.append('customer_name', customerName);
+            formData.append('customer_phone', '');
+            formData.append('delivery_address', '');
             formData.append('subtotal', getCartTotal().subtotalValue);
             formData.append('discount_amount', getCartTotal().discountValue);
             formData.append('total_amount', total);
             formData.append('payment_type', currentPaymentType);
             formData.append('payment_details', JSON.stringify(paymentDetails));
-            formData.append('order_notes', orderNotes.value);
+            formData.append('order_notes', '');
             formData.append('discount_reason', discountReason.value);
             
-            // Add file uploads
-            if (paymentProofUpload.files[0]) {
-                formData.append('payment_proof', paymentProofUpload.files[0]);
-            }
             if (discountIdUpload.files[0]) {
                 formData.append('discount_id', discountIdUpload.files[0]);
             }
 
             // Send to server
-            fetch('', {
+            fetch(cashierEndpoint, {
                 method: 'POST',
                 body: formData
             })
-            .then(response => {
-                // Check if response is OK
+            .then(async response => {
+                const text = await response.text();
+
                 if (!response.ok) {
-                    throw new Error('Network response was not ok');
+                    const responsePreview = text.trim().slice(0, 200);
+                    throw new Error(`Transaction request failed (${response.status}). ${responsePreview || 'No response details returned.'}`);
                 }
-                return response.text();
+
+                return text;
             })
             .then(text => {
                 console.log('Raw response:', text);

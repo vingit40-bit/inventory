@@ -13,6 +13,93 @@ function tableExists($conn, $table) {
     return $result && $result->num_rows > 0;
 }
 
+function ensureInventoryQuantityColumns($conn): bool {
+    if (!tableExists($conn, 'inventory_items')) {
+        return false;
+    }
+
+    $columnDefinitions = [
+        'filled_quantity' => "ALTER TABLE inventory_items ADD COLUMN filled_quantity INT NOT NULL DEFAULT 0 AFTER quantity",
+        'empty_quantity' => "ALTER TABLE inventory_items ADD COLUMN empty_quantity INT NOT NULL DEFAULT 0 AFTER filled_quantity",
+    ];
+
+    foreach ($columnDefinitions as $columnName => $sql) {
+        $result = $conn->query("SHOW COLUMNS FROM inventory_items LIKE '{$columnName}'");
+        if (!$result || $result->num_rows === 0) {
+            if ($conn->query($sql) !== true) {
+                return false;
+            }
+        }
+    }
+
+    $conn->query("
+        UPDATE inventory_items ii
+        INNER JOIN products p ON p.id = ii.product_id
+        SET
+            ii.filled_quantity = CASE
+                WHEN LOWER(p.category) LIKE '%refill%' OR LOWER(p.category) LIKE '%filled%' THEN ii.quantity
+                ELSE 0
+            END,
+            ii.empty_quantity = CASE
+                WHEN LOWER(p.category) LIKE '%cylinder%' OR LOWER(p.category) LIKE '%empty%' THEN ii.quantity
+                ELSE 0
+            END
+        WHERE ii.quantity > 0
+          AND ii.filled_quantity = 0
+          AND ii.empty_quantity = 0
+    ");
+
+    return true;
+}
+
+function normalizeProductCategoryKey($category): string {
+    $value = strtolower(trim((string) $category));
+    $value = str_replace(['&', '-'], ['and', '_'], $value);
+    $value = preg_replace('/[^a-z0-9]+/', '_', $value);
+    $value = trim((string) $value, '_');
+
+    if (strpos($value, 'cylinder') !== false || strpos($value, 'empty') !== false) {
+        return 'cylinder_tanks';
+    }
+    if (strpos($value, 'refill') !== false || strpos($value, 'filled') !== false) {
+        return 'lpg_refill_only';
+    }
+    if (strpos($value, 'accessor') !== false) {
+        return 'accessories';
+    }
+
+    return $value !== '' ? $value : 'uncategorized';
+}
+
+function categoryLabelFromKey(string $key): string {
+    return match ($key) {
+        'cylinder_tanks' => 'Cylinder Tanks',
+        'lpg_refill_only' => 'LPG (Refill Only)',
+        'accessories' => 'Accessories',
+        default => 'Other',
+    };
+}
+
+function findMatchingBranchProduct(array $products, string $categoryLabel, string $brand, string $variantType, string $size): ?array {
+    foreach ($products as $product) {
+        if (($product['category'] ?? '') !== $categoryLabel) {
+            continue;
+        }
+        if (($product['brand'] ?? '') !== $brand) {
+            continue;
+        }
+        if (($product['variant_type'] ?? '') !== $variantType) {
+            continue;
+        }
+        if (($product['size'] ?? '') !== $size) {
+            continue;
+        }
+        return $product;
+    }
+
+    return null;
+}
+
 function timeAgo(?string $dateTime): string {
     if (empty($dateTime)) {
         return 'Unknown time';
@@ -68,12 +155,16 @@ if (tableExists($conn, 'branches')) {
                 'branch_name' => $branchName,
                 'product_count' => 0,
                 'total_quantity' => 0,
+                'refill_quantity' => 0,
+                'cylinder_quantity' => 0,
+                'accessories_quantity' => 0,
                 'low_stock_items' => 0,
                 'out_of_stock_items' => 0,
                 'last_updated' => null,
                 'status' => 'No Inventory',
                 'statusClass' => 'bg-gray-100 text-gray-700',
                 'size_breakdown' => [],
+                'category_breakdown' => [],
                 'products' => [],
             ];
         }
@@ -82,15 +173,27 @@ if (tableExists($conn, 'branches')) {
 
 $activeBranchesCount = count($allBranches);
 
-if (tableExists($conn, 'branches') && tableExists($conn, 'inventory_items') && tableExists($conn, 'products')) {
+if (tableExists($conn, 'branches') && tableExists($conn, 'inventory_items') && tableExists($conn, 'products') && ensureInventoryQuantityColumns($conn)) {
     $inventoryQuery = "
         SELECT
             b.id AS branch_id,
             b.branch_name,
             p.id AS product_id,
             p.name AS product_name,
+            p.category AS product_category,
+            p.brand AS product_brand,
+            p.variant_type AS product_variant_type,
             p.size AS product_size,
-            p.min_stock,
+            CASE
+                WHEN COALESCE(ii.empty_quantity, 0) = 0 AND COALESCE(ii.filled_quantity, 0) = 0
+                    THEN COALESCE(p.empty_stock_quantity, 0)
+                ELSE COALESCE(ii.empty_quantity, 0)
+            END AS empty_quantity,
+            CASE
+                WHEN COALESCE(ii.empty_quantity, 0) = 0 AND COALESCE(ii.filled_quantity, 0) = 0
+                    THEN COALESCE(p.filled_stock_quantity, 0)
+                ELSE COALESCE(ii.filled_quantity, 0)
+            END AS filled_quantity,
             COALESCE(ii.quantity, 0) AS quantity,
             ii.updated_at
         FROM branches b
@@ -111,9 +214,12 @@ if (tableExists($conn, 'branches') && tableExists($conn, 'inventory_items') && t
             }
 
             $quantity = (int) ($row['quantity'] ?? 0);
-            $minStock = (int) ($row['min_stock'] ?? 0);
             $productName = (string) ($row['product_name'] ?? 'Unnamed Product');
+            $productCategory = (string) ($row['product_category'] ?? '');
+            $categoryKey = normalizeProductCategoryKey($productCategory);
             $productSize = trim((string) ($row['product_size'] ?? 'N/A'));
+            $productBrand = trim((string) ($row['product_brand'] ?? ''));
+            $productVariantType = trim((string) ($row['product_variant_type'] ?? ''));
             $updatedAt = $row['updated_at'] ?? null;
 
             $branchDetailsMap[$branchId]['product_count']++;
@@ -121,27 +227,27 @@ if (tableExists($conn, 'branches') && tableExists($conn, 'inventory_items') && t
             $totalInventory += $quantity;
             $trackedProducts++;
 
-            if ($quantity === 0) {
-                $branchDetailsMap[$branchId]['out_of_stock_items']++;
+            if ($categoryKey === 'lpg_refill_only') {
+                $branchDetailsMap[$branchId]['refill_quantity'] += $quantity;
+            } elseif ($categoryKey === 'cylinder_tanks') {
+                $branchDetailsMap[$branchId]['cylinder_quantity'] += $quantity;
+            } elseif ($categoryKey === 'accessories') {
+                $branchDetailsMap[$branchId]['accessories_quantity'] += $quantity;
             }
 
-            if ($minStock > 0 && $quantity <= $minStock) {
-                $branchDetailsMap[$branchId]['low_stock_items']++;
-                $lowStockAlerts++;
-                $notificationItems[] = [
-                    'branch_name' => $branchDetailsMap[$branchId]['branch_name'],
-                    'product_name' => $productName,
-                    'product_size' => $productSize,
-                    'quantity' => $quantity,
-                    'min_stock' => $minStock,
-                    'suggested_request' => max($minStock - $quantity, 0),
-                ];
+            if ($quantity === 0) {
+                $branchDetailsMap[$branchId]['out_of_stock_items']++;
             }
 
             if (!isset($branchDetailsMap[$branchId]['size_breakdown'][$productSize])) {
                 $branchDetailsMap[$branchId]['size_breakdown'][$productSize] = 0;
             }
             $branchDetailsMap[$branchId]['size_breakdown'][$productSize] += $quantity;
+
+            if (!isset($branchDetailsMap[$branchId]['category_breakdown'][$categoryKey])) {
+                $branchDetailsMap[$branchId]['category_breakdown'][$categoryKey] = 0;
+            }
+            $branchDetailsMap[$branchId]['category_breakdown'][$categoryKey] += $quantity;
 
             if ($updatedAt && ($branchDetailsMap[$branchId]['last_updated'] === null || strtotime($updatedAt) > strtotime($branchDetailsMap[$branchId]['last_updated']))) {
                 $branchDetailsMap[$branchId]['last_updated'] = $updatedAt;
@@ -150,14 +256,18 @@ if (tableExists($conn, 'branches') && tableExists($conn, 'inventory_items') && t
             $branchDetailsMap[$branchId]['products'][] = [
                 'id' => $productId,
                 'name' => $productName,
+                'category' => categoryLabelFromKey($categoryKey),
+                'brand' => $productBrand,
+                'variant_type' => $productVariantType,
                 'size' => $productSize,
                 'quantity' => $quantity,
-                'min_stock' => $minStock,
+                'empty_quantity' => (int) ($row['empty_quantity'] ?? 0),
+                'filled_quantity' => (int) ($row['filled_quantity'] ?? 0),
                 'updated_at' => $updatedAt,
-                'status' => $quantity === 0 ? 'Out of Stock' : (($minStock > 0 && $quantity <= $minStock) ? 'Low Stock' : 'Healthy'),
+                'status' => $quantity === 0 ? 'Out of Stock' : 'Healthy',
                 'statusClass' => $quantity === 0
                     ? 'bg-red-100 text-red-700'
-                    : (($minStock > 0 && $quantity <= $minStock) ? 'bg-yellow-100 text-yellow-700' : 'bg-green-100 text-green-700'),
+                    : 'bg-green-100 text-green-700',
             ];
         }
     }
@@ -179,6 +289,7 @@ foreach ($branchDetailsMap as $branchId => $branchData) {
     }
 
     ksort($branchDetailsMap[$branchId]['size_breakdown']);
+    ksort($branchDetailsMap[$branchId]['category_breakdown']);
 }
 
 foreach ($branchDetailsMap as $branchData) {
@@ -251,8 +362,152 @@ if ($selectedBranchId > 0 && isset($branchDetailsMap[$selectedBranchId])) {
             break;
         }
     }
+    if ($selectedBranchForRequest === null) {
+        foreach ($filteredBranches as $branchData) {
+            if ((int) ($branchData['product_count'] ?? 0) > 0 || (int) ($branchData['total_quantity'] ?? 0) > 0) {
+                $selectedBranchForRequest = $branchData;
+                break;
+            }
+        }
+    }
     if ($selectedBranchForRequest === null && !empty($filteredBranches)) {
         $selectedBranchForRequest = $filteredBranches[0];
+    }
+}
+
+$summaryBranch = null;
+if ($selectedBranchId > 0 && isset($branchDetailsMap[$selectedBranchId])) {
+    $summaryBranch = $branchDetailsMap[$selectedBranchId];
+} else {
+    $summaryBranch = [
+        'id' => 0,
+        'branch_name' => 'All Inventory',
+        'product_count' => 0,
+        'total_quantity' => 0,
+        'refill_quantity' => 0,
+        'cylinder_quantity' => 0,
+        'accessories_quantity' => 0,
+        'low_stock_items' => 0,
+        'out_of_stock_items' => 0,
+        'category_breakdown' => [],
+        'products' => [],
+    ];
+
+    $aggregatedProducts = [];
+    foreach ($filteredBranches as $branchData) {
+        $summaryBranch['product_count'] += (int) ($branchData['product_count'] ?? 0);
+        $summaryBranch['total_quantity'] += (int) ($branchData['total_quantity'] ?? 0);
+        $summaryBranch['refill_quantity'] += (int) ($branchData['refill_quantity'] ?? 0);
+        $summaryBranch['cylinder_quantity'] += (int) ($branchData['cylinder_quantity'] ?? 0);
+        $summaryBranch['accessories_quantity'] += (int) ($branchData['accessories_quantity'] ?? 0);
+        $summaryBranch['low_stock_items'] += (int) ($branchData['low_stock_items'] ?? 0);
+        $summaryBranch['out_of_stock_items'] += (int) ($branchData['out_of_stock_items'] ?? 0);
+
+        foreach (($branchData['category_breakdown'] ?? []) as $categoryKey => $quantity) {
+            if (!isset($summaryBranch['category_breakdown'][$categoryKey])) {
+                $summaryBranch['category_breakdown'][$categoryKey] = 0;
+            }
+            $summaryBranch['category_breakdown'][$categoryKey] += (int) $quantity;
+        }
+
+        foreach (($branchData['products'] ?? []) as $product) {
+            $productKey = implode('|', [
+                $product['name'] ?? '',
+                $product['category'] ?? '',
+                $product['brand'] ?? '',
+                $product['variant_type'] ?? '',
+                $product['size'] ?? '',
+            ]);
+
+            if (!isset($aggregatedProducts[$productKey])) {
+                $aggregatedProducts[$productKey] = $product;
+                $aggregatedProducts[$productKey]['quantity'] = 0;
+                $aggregatedProducts[$productKey]['empty_quantity'] = 0;
+                $aggregatedProducts[$productKey]['filled_quantity'] = 0;
+            }
+
+            $aggregatedProducts[$productKey]['quantity'] += (int) ($product['quantity'] ?? 0);
+            $aggregatedProducts[$productKey]['empty_quantity'] += (int) ($product['empty_quantity'] ?? 0);
+            $aggregatedProducts[$productKey]['filled_quantity'] += (int) ($product['filled_quantity'] ?? 0);
+        }
+    }
+
+    $summaryBranch['products'] = array_values($aggregatedProducts);
+}
+
+$refillOnlyExample = null;
+$buyTankExample = null;
+$summaryCategoryRows = [];
+
+if ($summaryBranch !== null) {
+    foreach ($summaryBranch['products'] as $product) {
+        if (($product['category'] ?? '') === 'LPG (Refill Only)') {
+            $matchingCylinder = findMatchingBranchProduct(
+                $summaryBranch['products'],
+                'Cylinder Tanks',
+                (string) ($product['brand'] ?? ''),
+                (string) ($product['variant_type'] ?? ''),
+                (string) ($product['size'] ?? '')
+            );
+
+            $product['matching_cylinder_quantity'] = (int) ($matchingCylinder['quantity'] ?? 0);
+
+            if ($refillOnlyExample === null) {
+                $refillOnlyExample = $product;
+            } elseif ($buyTankExample === null) {
+                $buyTankExample = $product;
+                break;
+            }
+        }
+    }
+
+    if ($buyTankExample === null) {
+        $buyTankExample = $refillOnlyExample;
+    }
+
+    foreach (($summaryBranch['category_breakdown'] ?? []) as $categoryKey => $quantity) {
+        $summaryCategoryRows[] = [
+            'label' => categoryLabelFromKey((string) $categoryKey),
+            'quantity' => (int) $quantity,
+        ];
+    }
+}
+
+// Group products by Brand + Variant Type for cylinder tanks view
+$groupedInventory = [];
+$accessoriesInventory = [];
+
+if ($summaryBranch !== null) {
+    foreach ($summaryBranch['products'] as $product) {
+        $brand = $product['brand'] ?? '';
+        $variant = $product['variant_type'] ?? '';
+        $category = $product['category'] ?? '';
+        $size = $product['size'] ?? '';
+
+        if ($category === 'Accessories') {
+            $accessoriesInventory[] = [
+                'item' => $product['name'] ?? $size,
+                'stock' => (int) ($product['quantity'] ?? 0),
+            ];
+        } elseif ($category === 'Cylinder Tanks' || $category === 'LPG (Refill Only)') {
+            $groupKey = $brand . '|' . $variant;
+            if (!isset($groupedInventory[$groupKey])) {
+                $groupedInventory[$groupKey] = [
+                    'brand' => $brand,
+                    'variant' => $variant,
+                    'sizes' => [],
+                ];
+            }
+            if (!isset($groupedInventory[$groupKey]['sizes'][$size])) {
+                $groupedInventory[$groupKey]['sizes'][$size] = [
+                    'filled' => 0,
+                    'empty' => 0,
+                ];
+            }
+
+            $groupedInventory[$groupKey]['sizes'][$size]['filled'] += (int) ($product['filled_quantity'] ?? 0);
+            $groupedInventory[$groupKey]['sizes'][$size]['empty'] += (int) ($product['empty_quantity'] ?? 0);
+        }
     }
 }
 
@@ -319,6 +574,20 @@ $branchJson = json_encode(array_values($branchDetailsMap), JSON_UNESCAPED_SLASHE
         .modal-backdrop {
             background: rgba(15, 23, 42, 0.55);
         }
+        .logic-card {
+            background: linear-gradient(180deg, #ffffff 0%, #f8fbff 100%);
+            border: 1px solid #dbeafe;
+            box-shadow: 0 10px 30px rgba(37, 99, 235, 0.08);
+        }
+        .logic-pill {
+            border: 1px solid #bfdbfe;
+            background: #eff6ff;
+            color: #1d4ed8;
+        }
+        .logic-step {
+            border: 1px solid #cbd5e1;
+            background: #ffffff;
+        }
         @media (max-width: 768px) {
             .inventory-controls {
                 flex-direction: column;
@@ -353,26 +622,7 @@ $branchJson = json_encode(array_values($branchDetailsMap), JSON_UNESCAPED_SLASHE
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path>
                         </svg>
                     </button>
-                    <form action="inventorymonitoring.php" method="get" class="flex-1 min-w-0">
-                        <?php if ($selectedBranchId > 0): ?>
-                            <input type="hidden" name="branch" value="<?php echo $selectedBranchId; ?>">
-                        <?php endif; ?>
-                        <div class="relative w-full max-w-xl">
-                            <input
-                                type="text"
-                                name="search"
-                                value="<?php echo htmlspecialchars($searchTerm); ?>"
-                                placeholder="Search branch, product, or size..."
-                                class="w-full pl-10 pr-12 py-2.5 bg-gray-100 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30 focus:bg-white transition-all"
-                            >
-                            <svg class="w-5 h-5 absolute left-3 top-2.5 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path>
-                            </svg>
-                            <button type="submit" class="absolute right-2 top-1.5 px-3 py-1.5 text-xs font-medium bg-primary text-white rounded-lg hover:bg-primaryHover transition-colors">
-                                Search
-                            </button>
-                        </div>
-                    </form>
+                    <h1 class="text-xl font-bold text-gray-800">Inventory</h1>
                 </div>
 
                 <div class="flex items-center space-x-2 lg:space-x-4 flex-shrink-0">
@@ -410,8 +660,30 @@ $branchJson = json_encode(array_values($branchDetailsMap), JSON_UNESCAPED_SLASHE
 
             <main class="flex-1 overflow-y-auto p-6 bg-gray-50">
                 <div class="mb-6">
-                    <h2 class="text-2xl font-bold text-gray-800">Inventory Monitoring</h2>
-                    <p class="text-gray-500 text-sm">Monitor live branch inventory, low-stock alerts, and recent transfers from the database.</p>
+                    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                        <div>
+                            <h2 class="text-2xl font-bold text-gray-800">Inventory Monitoring</h2>
+                            <p class="text-gray-500 text-sm">Monitor live branch inventory, low-stock alerts, and recent transfers from the database.</p>
+                        </div>
+                        <form action="inventorymonitoring.php" method="get" class="flex-shrink-0">
+                            <?php if ($searchTerm !== ''): ?>
+                                <input type="hidden" name="search" value="<?php echo htmlspecialchars($searchTerm); ?>">
+                            <?php endif; ?>
+                            <div class="relative w-48">
+                                <select name="branch" onchange="this.form.submit()" class="w-full pl-3 pr-8 py-2 bg-white border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary transition-all appearance-none cursor-pointer">
+                                    <option value="0" <?php echo $selectedBranchId === 0 ? 'selected' : ''; ?>>All Branches</option>
+                                    <?php foreach ($allBranches as $branch): ?>
+                                        <option value="<?php echo $branch['id']; ?>" <?php echo $selectedBranchId === $branch['id'] ? 'selected' : ''; ?>>
+                                            <?php echo htmlspecialchars($branch['branch_name']); ?>
+                                        </option>
+                                    <?php endforeach; ?>
+                                </select>
+                                <svg class="w-4 h-4 absolute right-3 top-1/2 transform -translate-y-1/2 text-gray-400 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path>
+                                </svg>
+                            </div>
+                        </form>
+                    </div>
                     <?php if ($searchTerm !== '' || $selectedBranchId > 0): ?>
                         <div class="mt-3 flex flex-wrap items-center gap-2 text-xs">
                             <?php if ($searchTerm !== ''): ?>
@@ -487,92 +759,68 @@ $branchJson = json_encode(array_values($branchDetailsMap), JSON_UNESCAPED_SLASHE
                     </div>
                 </div>
 
-                <div class="bg-white rounded-2xl shadow-sm mb-6 fade-in">
-                    <div class="p-6 border-b border-gray-100 flex items-center justify-between gap-4 inventory-controls">
-                        <h3 class="text-lg font-semibold text-gray-800">Branch Inventory</h3>
-                        <div class="flex items-center gap-3 inventory-controls">
-                            <form action="inventorymonitoring.php" method="get" class="flex items-center gap-3 inventory-controls">
-                                <?php if ($searchTerm !== ''): ?>
-                                    <input type="hidden" name="search" value="<?php echo htmlspecialchars($searchTerm); ?>">
-                                <?php endif; ?>
-                                <select name="branch" class="px-3 py-2 bg-gray-100 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30">
-                                    <option value="0">All Branches</option>
-                                    <?php foreach ($allBranches as $branch): ?>
-                                        <option value="<?php echo (int) $branch['id']; ?>" <?php echo $selectedBranchId === (int) $branch['id'] ? 'selected' : ''; ?>>
-                                            <?php echo htmlspecialchars($branch['branch_name']); ?>
-                                        </option>
-                                    <?php endforeach; ?>
-                                </select>
-                                <button type="submit" class="px-4 py-2 bg-gray-900 text-white rounded-xl text-sm font-medium hover:bg-gray-800 transition-colors">
-                                    Apply
-                                </button>
-                            </form>
-                            <button id="requestStockButton" type="button" class="px-4 py-2 bg-primary text-white rounded-xl text-sm font-medium hover:bg-primaryHover transition-colors flex items-center justify-center">
-                                <svg class="w-5 h-5 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"></path>
-                                </svg>
-                                Request Stock
-                            </button>
-                        </div>
-                    </div>
-                    <div class="overflow-x-auto">
-                        <table class="w-full">
-                            <thead class="bg-gray-50">
-                                <tr>
-                                    <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Branch</th>
-                                    <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Products</th>
-                                    <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Total Qty</th>
-                                    <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Low Stock</th>
-                                    <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Sizes</th>
-                                    <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Last Update</th>
-                                    <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Status</th>
-                                    <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Actions</th>
-                                </tr>
-                            </thead>
-                            <tbody class="divide-y divide-gray-100">
-                                <?php if (empty($filteredBranches)): ?>
-                                    <tr>
-                                        <td colspan="8" class="px-6 py-8 text-center text-gray-500">
-                                            No branch inventory matched the current filters.
-                                        </td>
-                                    </tr>
-                                <?php else: ?>
-                                    <?php foreach ($filteredBranches as $branch): ?>
-                                        <tr class="hover:bg-gray-50 transition-colors">
-                                            <td class="px-4 py-3 whitespace-nowrap text-sm font-medium text-gray-800"><?php echo htmlspecialchars($branch['branch_name']); ?></td>
-                                            <td class="px-4 py-3 whitespace-nowrap text-sm text-gray-600"><?php echo number_format($branch['product_count']); ?></td>
-                                            <td class="px-4 py-3 whitespace-nowrap text-sm font-semibold text-gray-800"><?php echo number_format($branch['total_quantity']); ?></td>
-                                            <td class="px-4 py-3 whitespace-nowrap text-sm text-gray-600"><?php echo number_format($branch['low_stock_items']); ?></td>
-                                            <td class="px-4 py-3 text-sm text-gray-600">
-                                                <?php if (empty($branch['size_breakdown'])): ?>
-                                                    <span class="text-gray-400">No sizes</span>
-                                                <?php else: ?>
-                                                    <?php
-                                                        $sizeParts = [];
-                                                        foreach ($branch['size_breakdown'] as $size => $quantity) {
-                                                            $sizeParts[] = $size . ': ' . number_format($quantity);
-                                                        }
-                                                        echo htmlspecialchars(implode(', ', $sizeParts));
-                                                    ?>
-                                                <?php endif; ?>
-                                            </td>
-                                            <td class="px-4 py-3 whitespace-nowrap text-sm text-gray-600">
-                                                <?php echo $branch['last_updated'] ? date('M d, Y h:i A', strtotime($branch['last_updated'])) : 'No updates yet'; ?>
-                                            </td>
-                                            <td class="px-4 py-3 whitespace-nowrap">
-                                                <span class="px-2 py-1 text-xs font-medium <?php echo $branch['statusClass']; ?> rounded-full"><?php echo htmlspecialchars($branch['status']); ?></span>
-                                            </td>
-                                            <td class="px-4 py-3 whitespace-nowrap text-sm">
-                                                <button type="button" class="text-primary hover:text-primaryHover font-medium branch-details-button" data-branch-id="<?php echo (int) $branch['id']; ?>">
-                                                    Details
-                                                </button>
-                                            </td>
+                <!-- Grouped Inventory Summary -->
+                <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6 mb-6 fade-in">
+                    <?php foreach ($groupedInventory as $group): ?>
+                        <?php
+                            $brand = $group['brand'];
+                            $variant = $group['variant'];
+                            $sizes = $group['sizes'];
+                            $brandColor = stripos($brand, 'tin') !== false ? 'bg-blue-600' : 'bg-purple-600';
+                        ?>
+                        <div class="bg-white rounded-2xl shadow-sm overflow-hidden">
+                            <div class="<?php echo $brandColor; ?> text-white px-4 py-3">
+                                <h4 class="font-semibold text-sm uppercase tracking-wide"><?php echo htmlspecialchars($brand); ?> (<?php echo htmlspecialchars($variant); ?>)</h4>
+                            </div>
+                            <div class="p-4">
+                                <table class="w-full text-sm">
+                                    <thead>
+                                        <tr class="text-gray-500 border-b">
+                                            <th class="text-left py-2 font-medium">Size</th>
+                                            <th class="text-center py-2 font-medium">Filled</th>
+                                            <th class="text-center py-2 font-medium">Empty</th>
                                         </tr>
-                                    <?php endforeach; ?>
-                                <?php endif; ?>
-                            </tbody>
-                        </table>
-                    </div>
+                                    </thead>
+                                    <tbody>
+                                        <?php foreach ($sizes as $size => $qty): ?>
+                                            <tr class="border-b border-gray-50 last:border-0">
+                                                <td class="py-2 text-gray-800 font-medium"><?php echo htmlspecialchars($size); ?></td>
+                                                <td class="py-2 text-center text-green-600 font-semibold"><?php echo number_format($qty['filled']); ?></td>
+                                                <td class="py-2 text-center text-blue-600 font-semibold"><?php echo number_format($qty['empty']); ?></td>
+                                            </tr>
+                                        <?php endforeach; ?>
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    <?php endforeach; ?>
+
+                    <!-- Accessories Inventory Card -->
+                    <?php if (!empty($accessoriesInventory)): ?>
+                        <div class="bg-white rounded-2xl shadow-sm overflow-hidden">
+                            <div class="bg-orange-500 text-white px-4 py-3">
+                                <h4 class="font-semibold text-sm uppercase tracking-wide">Accessories Inventory</h4>
+                            </div>
+                            <div class="p-4">
+                                <table class="w-full text-sm">
+                                    <thead>
+                                        <tr class="text-gray-500 border-b">
+                                            <th class="text-left py-2 font-medium">Item</th>
+                                            <th class="text-right py-2 font-medium">Stock Qty</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        <?php foreach ($accessoriesInventory as $accessory): ?>
+                                            <tr class="border-b border-gray-50 last:border-0">
+                                                <td class="py-2 text-gray-800 font-medium"><?php echo htmlspecialchars($accessory['item']); ?></td>
+                                                <td class="py-2 text-right text-gray-800 font-semibold"><?php echo number_format($accessory['stock']); ?></td>
+                                            </tr>
+                                        <?php endforeach; ?>
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    <?php endif; ?>
                 </div>
 
                 <div class="bg-white rounded-2xl shadow-sm mb-6 fade-in fade-in-delay-1">
@@ -684,14 +932,29 @@ $branchJson = json_encode(array_values($branchDetailsMap), JSON_UNESCAPED_SLASHE
                             <p id="branchLowStockCount" class="text-xl font-semibold text-gray-800 mt-1">0</p>
                         </div>
                     </div>
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
+                        <div class="bg-blue-50 rounded-xl p-4">
+                            <p class="text-xs text-blue-700">Refill Qty</p>
+                            <p id="branchRefillQuantity" class="text-xl font-semibold text-blue-900 mt-1">0</p>
+                        </div>
+                        <div class="bg-amber-50 rounded-xl p-4">
+                            <p class="text-xs text-amber-700">Cylinder Qty</p>
+                            <p id="branchCylinderQuantity" class="text-xl font-semibold text-amber-900 mt-1">0</p>
+                        </div>
+                        <div class="bg-emerald-50 rounded-xl p-4">
+                            <p class="text-xs text-emerald-700">Accessories Qty</p>
+                            <p id="branchAccessoriesQuantity" class="text-xl font-semibold text-emerald-900 mt-1">0</p>
+                        </div>
+                    </div>
                     <div class="overflow-x-auto">
                         <table class="w-full">
                             <thead class="bg-gray-50">
                                 <tr>
                                     <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase">Product</th>
+                                    <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase">Category</th>
+                                    <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase">Brand / Variant</th>
                                     <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase">Size</th>
                                     <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase">Quantity</th>
-                                    <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase">Min Stock</th>
                                     <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase">Status</th>
                                 </tr>
                             </thead>
@@ -727,25 +990,25 @@ $branchJson = json_encode(array_values($branchDetailsMap), JSON_UNESCAPED_SLASHE
                         <?php
                             $requestItems = array_values(array_filter(
                                 $selectedBranchForRequest['products'],
-                                static fn($product) => (int) $product['min_stock'] > 0 && (int) $product['quantity'] <= (int) $product['min_stock']
+                                static fn($product) => (int) $product['quantity'] === 0
                             ));
                         ?>
                         <?php if (empty($requestItems)): ?>
                             <div class="rounded-xl bg-green-50 p-4 text-sm text-green-700">
-                                This branch currently has no low-stock items based on the configured minimum stock levels.
+                                This branch currently has no out-of-stock items based on the selected inventory.
                             </div>
                         <?php else: ?>
-                            <div class="rounded-xl border border-yellow-200 bg-yellow-50 px-4 py-3 text-sm text-yellow-800 mb-4">
-                                Suggested request quantities are calculated as `min_stock - current_quantity`.
+                            <div class="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-800 mb-4">
+                                This draft is branch-specific and based solely on the selected branch inventory.
                             </div>
                             <div class="overflow-x-auto">
                                 <table class="w-full">
                                     <thead class="bg-gray-50">
                                         <tr>
                                             <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase">Product</th>
+                                            <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase">Category</th>
                                             <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase">Current</th>
-                                            <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase">Minimum</th>
-                                            <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase">Suggested Request</th>
+                                            <th class="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase">Status</th>
                                         </tr>
                                     </thead>
                                     <tbody class="divide-y divide-gray-100">
@@ -755,11 +1018,9 @@ $branchJson = json_encode(array_values($branchDetailsMap), JSON_UNESCAPED_SLASHE
                                                     <?php echo htmlspecialchars($item['name']); ?>
                                                     <span class="text-gray-500">(<?php echo htmlspecialchars($item['size']); ?>)</span>
                                                 </td>
+                                                <td class="px-4 py-3 text-sm text-gray-600"><?php echo htmlspecialchars($item['category'] ?? 'Other'); ?></td>
                                                 <td class="px-4 py-3 text-sm text-gray-600"><?php echo number_format((int) $item['quantity']); ?></td>
-                                                <td class="px-4 py-3 text-sm text-gray-600"><?php echo number_format((int) $item['min_stock']); ?></td>
-                                                <td class="px-4 py-3 text-sm font-semibold text-primary">
-                                                    <?php echo number_format(max((int) $item['min_stock'] - (int) $item['quantity'], 0)); ?>
-                                                </td>
+                                                <td class="px-4 py-3 text-sm"><span class="px-2 py-1 text-xs font-medium rounded-full <?php echo htmlspecialchars($item['statusClass'] ?? 'bg-gray-100 text-gray-700'); ?>"><?php echo htmlspecialchars($item['status'] ?? 'Out of Stock'); ?></span></td>
                                             </tr>
                                         <?php endforeach; ?>
                                     </tbody>
@@ -782,14 +1043,14 @@ $branchJson = json_encode(array_values($branchDetailsMap), JSON_UNESCAPED_SLASHE
             <div class="w-full max-w-2xl bg-white rounded-2xl shadow-2xl overflow-hidden">
                 <div class="px-6 py-4 border-b border-gray-100 flex items-center justify-between">
                     <div>
-                        <h3 class="text-lg font-semibold text-gray-800">Low Stock Alerts</h3>
-                        <p class="text-sm text-gray-500 mt-1">Current alerts from inventory quantities versus product minimum stock.</p>
+                        <h3 class="text-lg font-semibold text-gray-800">Out-of-Stock Alerts</h3>
+                        <p class="text-sm text-gray-500 mt-1">Current branch inventory alerts for products that are out of stock.</p>
                     </div>
                     <button type="button" class="close-modal text-gray-400 hover:text-gray-600 text-2xl leading-none" data-modal="alertsModal">&times;</button>
                 </div>
                 <div class="p-6 max-h-[70vh] overflow-y-auto">
                     <?php if (empty($notificationItems)): ?>
-                        <p class="text-sm text-gray-500">No low stock alerts at the moment.</p>
+                        <p class="text-sm text-gray-500">No out-of-stock alerts at the moment.</p>
                     <?php else: ?>
                         <div class="space-y-3">
                             <?php foreach (array_slice($notificationItems, 0, 20) as $alert): ?>
@@ -802,8 +1063,7 @@ $branchJson = json_encode(array_values($branchDetailsMap), JSON_UNESCAPED_SLASHE
                                     </div>
                                     <div class="text-right text-xs text-gray-600">
                                         <p>Current: <?php echo number_format((int) $alert['quantity']); ?></p>
-                                        <p>Minimum: <?php echo number_format((int) $alert['min_stock']); ?></p>
-                                        <p class="text-red-600 font-medium">Need: <?php echo number_format((int) $alert['suggested_request']); ?></p>
+                                        <p class="text-red-600 font-medium">Status: Out of Stock</p>
                                     </div>
                                 </div>
                             <?php endforeach; ?>
@@ -854,12 +1114,15 @@ $branchJson = json_encode(array_values($branchDetailsMap), JSON_UNESCAPED_SLASHE
             document.getElementById('branchProductsCount').textContent = Number(branch.product_count || 0).toLocaleString();
             document.getElementById('branchTotalQuantity').textContent = Number(branch.total_quantity || 0).toLocaleString();
             document.getElementById('branchLowStockCount').textContent = Number(branch.low_stock_items || 0).toLocaleString();
+            document.getElementById('branchRefillQuantity').textContent = Number(branch.refill_quantity || 0).toLocaleString();
+            document.getElementById('branchCylinderQuantity').textContent = Number(branch.cylinder_quantity || 0).toLocaleString();
+            document.getElementById('branchAccessoriesQuantity').textContent = Number(branch.accessories_quantity || 0).toLocaleString();
 
             const tableBody = document.getElementById('branchProductsTable');
             tableBody.innerHTML = '';
 
             if (!branch.products || branch.products.length === 0) {
-                tableBody.innerHTML = '<tr><td colspan="5" class="px-4 py-6 text-center text-sm text-gray-500">No product inventory for this branch.</td></tr>';
+                tableBody.innerHTML = '<tr><td colspan="6" class="px-4 py-6 text-center text-sm text-gray-500">No product inventory for this branch.</td></tr>';
                 return;
             }
 
@@ -867,9 +1130,10 @@ $branchJson = json_encode(array_values($branchDetailsMap), JSON_UNESCAPED_SLASHE
                 const row = document.createElement('tr');
                 row.innerHTML = `
                     <td class="px-4 py-3 text-sm text-gray-800">${escapeHtml(product.name || 'Unnamed Product')}</td>
+                    <td class="px-4 py-3 text-sm text-gray-600">${escapeHtml(product.category || 'Other')}</td>
+                    <td class="px-4 py-3 text-sm text-gray-600">${escapeHtml([product.brand || '-', product.variant_type || '-'].join(' / '))}</td>
                     <td class="px-4 py-3 text-sm text-gray-600">${escapeHtml(product.size || 'N/A')}</td>
                     <td class="px-4 py-3 text-sm text-gray-600">${Number(product.quantity || 0).toLocaleString()}</td>
-                    <td class="px-4 py-3 text-sm text-gray-600">${Number(product.min_stock || 0).toLocaleString()}</td>
                     <td class="px-4 py-3 text-sm"><span class="px-2 py-1 text-xs font-medium rounded-full ${product.statusClass}">${escapeHtml(product.status || 'Unknown')}</span></td>
                 `;
                 tableBody.appendChild(row);
@@ -900,7 +1164,7 @@ $branchJson = json_encode(array_values($branchDetailsMap), JSON_UNESCAPED_SLASHE
         });
 
         notificationsButton.addEventListener('click', () => openModal('alertsModal'));
-        requestStockButton.addEventListener('click', () => openModal('requestStockModal'));
+        requestStockButton?.addEventListener('click', () => openModal('requestStockModal'));
 
         document.querySelectorAll('.branch-details-button').forEach(button => {
             button.addEventListener('click', () => {

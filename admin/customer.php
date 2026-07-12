@@ -1,119 +1,247 @@
 <?php
 session_start();
 
-// Check if user is logged in
-if (!isset($_SESSION['logged_in']) || $_SESSION['logged_in'] !== true) {
+// Check if user is logged in and is admin
+if (!isset($_SESSION['logged_in']) || $_SESSION['logged_in'] !== true || $_SESSION['user_role'] !== 'admin') {
     header('Location: ../index.php');
     exit();
 }
 
-// Branch data
-$branches = [
-    'main' => 'Main Branch',
-    'branch_a' => 'Branch A',
-    'branch_b' => 'Branch B',
-    'branch_c' => 'Branch C',
-    'branch_d' => 'Branch D',
-];
+// Include database connection
+require_once '../config/connect.php';
+require_once '../config/auth.php';
 
-// Sample customer data
-$customers = [
-    [
-        'id' => 'CUST-001',
-        'name' => 'John Doe',
-        'email' => 'john.doe@email.com',
-        'phone' => '09123456789',
-        'branch' => 'Main Branch',
-        'type' => 'Residential',
-        'total_orders' => 45,
-        'total_spent' => 12450,
-        'status' => 'Active',
-        'credit_status' => 'None',
-        'credit_amount' => 0,
-        'borrowed_cylinders' => 0,
-    ],
-    [
-        'id' => 'CUST-002',
-        'name' => 'Sarah Martinez',
-        'email' => 'sarah.m@email.com',
-        'phone' => '09123456790',
-        'branch' => 'Branch C',
-        'type' => 'Commercial',
-        'total_orders' => 128,
-        'total_spent' => 45890,
-        'status' => 'Active',
-        'credit_status' => 'Pending',
-        'credit_amount' => 5000,
-        'borrowed_cylinders' => 2,
-    ],
-    [
-        'id' => 'CUST-003',
-        'name' => 'Robert Johnson',
-        'email' => 'r.johnson@email.com',
-        'phone' => '09123456791',
-        'branch' => 'Main Branch',
-        'type' => 'VIP',
-        'total_orders' => 256,
-        'total_spent' => 89340,
-        'status' => 'Active',
-        'credit_status' => 'Approved',
-        'credit_amount' => 15000,
-        'borrowed_cylinders' => 5,
-    ],
-    [
-        'id' => 'CUST-004',
-        'name' => 'Emily Wilson',
-        'email' => 'emily.w@email.com',
-        'phone' => '09123456792',
-        'branch' => 'Branch A',
-        'type' => 'Residential',
-        'total_orders' => 32,
-        'total_spent' => 8760,
-        'status' => 'Active',
-        'credit_status' => 'None',
-        'credit_amount' => 0,
-        'borrowed_cylinders' => 1,
-    ],
-    [
-        'id' => 'CUST-005',
-        'name' => 'Michael Brown',
-        'email' => 'm.brown@email.com',
-        'phone' => '09123456793',
-        'branch' => 'Branch B',
-        'type' => 'Commercial',
-        'total_orders' => 67,
-        'total_spent' => 23450,
-        'status' => 'Pending',
-        'credit_status' => 'Pending',
-        'credit_amount' => 8000,
-        'borrowed_cylinders' => 0,
-    ],
-];
+// Helper function to check if table exists
+function tableExists($conn, $table) {
+    $result = $conn->query("SHOW TABLES LIKE '$table'");
+    return $result && $result->num_rows > 0;
+}
 
-// Sample purchase history data
-$purchaseHistory = [
-    [
-        'id' => 'ORD-001',
-        'date' => '2024-01-15',
-        'items' => '11kg LPG Cylinder x2',
-        'amount' => 1700,
-        'status' => 'Completed',
-    ],
-    [
-        'id' => 'ORD-002',
-        'date' => '2024-01-10',
-        'items' => '22kg LPG Cylinder x1',
-        'amount' => 1200,
-        'status' => 'Completed',
-    ],
-    [
-        'id' => 'ORD-003',
-        'date' => '2024-01-05',
-        'items' => 'Gas Regulator x1',
-        'amount' => 450,
-        'status' => 'Completed',
-    ],
-];
+// Helper function to get customer details
+function getCustomerDetails($conn, $customerId) {
+    $query = "SELECT c.*, 
+              COALESCE(COUNT(DISTINCT t.id), 0) as total_orders,
+              COALESCE(SUM(t.total_amount), 0) as total_spent
+              FROM customers c
+              LEFT JOIN transactions t ON c.id = t.customer_id
+              WHERE c.id = ?
+              GROUP BY c.id";
+    $stmt = $conn->prepare($query);
+    $stmt->bind_param("i", $customerId);
+    $stmt->execute();
+    $result = $stmt->get_result();
+    return $result->fetch_assoc();
+}
+
+// Handle AJAX requests
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_SERVER['HTTP_X_REQUESTED_WITH']) && strtolower($_SERVER['HTTP_X_REQUESTED_WITH']) == 'xmlhttprequest') {
+    header('Content-Type: application/json');
+    
+    $action = $_POST['action'] ?? '';
+    
+    // Add Customer
+    if ($action === 'add_customer') {
+        $name = trim($_POST['name'] ?? '');
+        $phone = trim($_POST['phone'] ?? '');
+        $address = trim($_POST['address'] ?? '');
+        $email = trim($_POST['email'] ?? '');
+        $customer_type = trim($_POST['customer_type'] ?? 'Residential');
+        $branch_id = intval($_POST['branch_id'] ?? 0);
+        
+        if (empty($name)) {
+            echo json_encode(['success' => false, 'message' => 'Customer name is required']);
+            exit();
+        }
+        
+        $query = "INSERT INTO customers (name, phone, address, created_at, updated_at, is_active) VALUES (?, ?, ?, NOW(), NOW(), 1)";
+        $stmt = $conn->prepare($query);
+        $stmt->bind_param("sss", $name, $phone, $address);
+        
+        if ($stmt->execute()) {
+            $customerId = $conn->insert_id;
+            
+            // Additional details would go to a customer_details table if it existed
+            echo json_encode(['success' => true, 'message' => 'Customer added successfully', 'customer_id' => $customerId]);
+        } else {
+            echo json_encode(['success' => false, 'message' => 'Failed to add customer']);
+        }
+        exit();
+    }
+    
+    // Edit Customer
+    if ($action === 'edit_customer') {
+        $customer_id = intval($_POST['customer_id'] ?? 0);
+        $name = trim($_POST['name'] ?? '');
+        $phone = trim($_POST['phone'] ?? '');
+        $address = trim($_POST['address'] ?? '');
+        $is_active = intval($_POST['is_active'] ?? 1);
+        
+        if ($customer_id <= 0 || empty($name)) {
+            echo json_encode(['success' => false, 'message' => 'Invalid customer data']);
+            exit();
+        }
+        
+        $query = "UPDATE customers SET name = ?, phone = ?, address = ?, is_active = ?, updated_at = NOW() WHERE id = ?";
+        $stmt = $conn->prepare($query);
+        $stmt->bind_param("sssii", $name, $phone, $address, $is_active, $customer_id);
+        
+        if ($stmt->execute()) {
+            echo json_encode(['success' => true, 'message' => 'Customer updated successfully']);
+        } else {
+            echo json_encode(['success' => false, 'message' => 'Failed to update customer']);
+        }
+        exit();
+    }
+    
+    // Get Customer Details
+    if ($action === 'get_customer_details') {
+        $customer_id = intval($_POST['customer_id'] ?? 0);
+        
+        if ($customer_id <= 0) {
+            echo json_encode(['success' => false, 'message' => 'Invalid customer ID']);
+            exit();
+        }
+        
+        $query = "SELECT c.*, 
+                  COALESCE(COUNT(DISTINCT t.id), 0) as total_orders,
+                  COALESCE(SUM(t.total_amount), 0) as total_spent
+                  FROM customers c
+                  LEFT JOIN transactions t ON c.id = t.customer_id
+                  WHERE c.id = ?
+                  GROUP BY c.id";
+        $stmt = $conn->prepare($query);
+        $stmt->bind_param("i", $customer_id);
+        $stmt->execute();
+        $result = $stmt->get_result();
+        $customer = $result->fetch_assoc();
+        
+        // Get recent transactions
+        $transactions_query = "SELECT transaction_id, total_amount, payment_type, created_at 
+                               FROM transactions 
+                               WHERE customer_id = ? 
+                               ORDER BY created_at DESC 
+                               LIMIT 10";
+        $stmt2 = $conn->prepare($transactions_query);
+        $stmt2->bind_param("i", $customer_id);
+        $stmt2->execute();
+        $transactions = $stmt2->get_result()->fetch_all(MYSQLI_ASSOC);
+        
+        if ($customer) {
+            echo json_encode(['success' => true, 'customer' => $customer, 'transactions' => $transactions]);
+        } else {
+            echo json_encode(['success' => false, 'message' => 'Customer not found']);
+        }
+        exit();
+    }
+    
+    // Get Purchase History
+    if ($action === 'get_purchase_history') {
+        $customer_id = intval($_POST['customer_id'] ?? 0);
+        
+        if ($customer_id <= 0) {
+            echo json_encode(['success' => false, 'message' => 'Invalid customer ID']);
+            exit();
+        }
+        
+        $query = "SELECT t.transaction_id, t.created_at, t.total_amount, t.payment_type,
+                         GROUP_CONCAT(CONCAT(p.name, ' x', ti.quantity) SEPARATOR ', ') as items
+                  FROM transactions t
+                  LEFT JOIN transaction_items ti ON t.id = ti.transaction_id
+                  LEFT JOIN products p ON ti.product_id = p.id
+                  WHERE t.customer_id = ?
+                  GROUP BY t.id
+                  ORDER BY t.created_at DESC";
+        $stmt = $conn->prepare($query);
+        $stmt->bind_param("i", $customer_id);
+        $stmt->execute();
+        $result = $stmt->get_result();
+        $history = $result->fetch_all(MYSQLI_ASSOC);
+        
+        echo json_encode(['success' => true, 'history' => $history]);
+        exit();
+    }
+    
+    // Filter Customers
+    if ($action === 'filter_customers') {
+        $search = trim($_POST['search'] ?? '');
+        $branch_id = intval($_POST['branch_id'] ?? 0);
+        
+        $query = "SELECT c.*, 
+                  COALESCE(COUNT(DISTINCT t.id), 0) as total_orders,
+                  COALESCE(SUM(t.total_amount), 0) as total_spent
+                  FROM customers c
+                  LEFT JOIN transactions t ON c.id = t.customer_id
+                  WHERE 1=1";
+        
+        $params = [];
+        $types = "";
+        
+        if (!empty($search)) {
+            $query .= " AND (c.name LIKE ? OR c.phone LIKE ? OR c.address LIKE ?)";
+            $searchParam = "%$search%";
+            $params[] = $searchParam;
+            $params[] = $searchParam;
+            $params[] = $searchParam;
+            $types .= "sss";
+        }
+        
+        if ($branch_id > 0) {
+            // Since customers table doesn't have branch_id, we'll filter by transactions branch
+            $query .= " AND EXISTS (SELECT 1 FROM transactions t2 WHERE t2.customer_id = c.id AND t2.branch_id = ?)";
+            $params[] = $branch_id;
+            $types .= "i";
+        }
+        
+        $query .= " GROUP BY c.id ORDER BY c.created_at DESC";
+        
+        $stmt = $conn->prepare($query);
+        if (!empty($params)) {
+            $stmt->bind_param($types, ...$params);
+        }
+        $stmt->execute();
+        $result = $stmt->get_result();
+        $customers = $result->fetch_all(MYSQLI_ASSOC);
+        
+        echo json_encode(['success' => true, 'customers' => $customers]);
+        exit();
+    }
+}
+
+// Fetch branches
+$branches = [];
+if (tableExists($conn, 'branches')) {
+    $query = "SELECT id, branch_name FROM branches WHERE status = 'active' ORDER BY branch_name";
+    $result = $conn->query($query);
+    if ($result) {
+        while ($row = $result->fetch_assoc()) {
+            $branches[$row['id']] = $row['branch_name'];
+        }
+    }
+}
+
+// Fetch customers with order statistics
+$customers = [];
+if (tableExists($conn, 'customers')) {
+    $query = "SELECT 
+                c.id,
+                c.name,
+                c.phone,
+                c.address,
+                c.is_active,
+                c.created_at,
+                COALESCE(COUNT(DISTINCT t.id), 0) as total_orders,
+                COALESCE(SUM(t.total_amount), 0) as total_spent
+              FROM customers c
+              LEFT JOIN transactions t ON c.id = t.customer_id
+              GROUP BY c.id, c.name, c.phone, c.address, c.is_active, c.created_at
+              ORDER BY c.created_at DESC";
+    $result = $conn->query($query);
+    if ($result) {
+        while ($row = $result->fetch_assoc()) {
+            $customers[] = $row;
+        }
+    }
+}
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -159,6 +287,18 @@ $purchaseHistory = [
         .fade-in {
             animation: fadeIn 0.5s ease-out forwards;
         }
+        .loading-spinner {
+            border: 3px solid #f3f3f3;
+            border-top: 3px solid #1877f2;
+            border-radius: 50%;
+            width: 40px;
+            height: 40px;
+            animation: spin 1s linear infinite;
+        }
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
     </style>
 </head>
 <body class="bg-gray-50">
@@ -178,17 +318,9 @@ $purchaseHistory = [
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path>
                         </svg>
                     </button>
-                    <div class="flex items-center gap-2">
-                        <h2 class="text-xl font-bold text-gray-800">Customer Management</h2>
-                    </div>
+                    <h1 class="text-xl font-bold text-gray-800">Customers</h1>
                 </div>
                 <div class="flex items-center space-x-2 lg:space-x-4 flex-shrink-0">
-                    <button class="p-2 rounded-lg hover:bg-gray-100 relative" title="Notifications">
-                        <svg class="w-6 h-6 text-gray-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"></path>
-                        </svg>
-                        <span class="absolute top-1 right-1 w-2.5 h-2.5 bg-red-500 rounded-full border-2 border-white"></span>
-                    </button>
                     <div class="relative">
                         <button onclick="toggleUserMenu()" class="flex items-center space-x-2 lg:space-x-3 p-2 rounded-lg hover:bg-gray-100 transition-colors">
                             <div class="w-9 h-9 lg:w-10 lg:h-10 bg-primary rounded-full flex items-center justify-center text-white font-semibold text-sm lg:text-base flex-shrink-0">
@@ -220,8 +352,8 @@ $purchaseHistory = [
                             <label class="block text-sm font-medium text-gray-700 mb-2">Select Branch</label>
                             <select id="customerBranch" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30">
                                 <option value="">All Branches</option>
-                                <?php foreach ($branches as $key => $name): ?>
-                                    <option value="<?php echo $key; ?>"><?php echo $name; ?></option>
+                                <?php foreach ($branches as $id => $name): ?>
+                                    <option value="<?php echo $id; ?>"><?php echo htmlspecialchars($name); ?></option>
                                 <?php endforeach; ?>
                             </select>
                         </div>
@@ -236,14 +368,8 @@ $purchaseHistory = [
                         </div>
                         <div>
                             <label class="block text-sm font-medium text-gray-700 mb-2">&nbsp;</label>
-                            <button onclick="openAddCustomerModal()" class="w-full px-4 py-2.5 bg-green-600 text-white rounded-xl text-sm font-medium hover:bg-green-700 transition-colors">
-                                + Add Customer
-                            </button>
-                        </div>
-                        <div>
-                            <label class="block text-sm font-medium text-gray-700 mb-2">&nbsp;</label>
-                            <button onclick="openEditCustomerModal()" class="w-full px-4 py-2.5 bg-blue-600 text-white rounded-xl text-sm font-medium hover:bg-blue-700 transition-colors">
-                                Edit Customer
+                            <button onclick="refreshCustomerList()" class="w-full px-4 py-2.5 bg-blue-600 text-white rounded-xl text-sm font-medium hover:bg-blue-700 transition-colors">
+                                Refresh List
                             </button>
                         </div>
                     </div>
@@ -259,187 +385,80 @@ $purchaseHistory = [
                             <thead class="bg-gray-50">
                                 <tr>
                                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Customer</th>
-                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Type</th>
-                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Branch</th>
+                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Contact</th>
+                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Address</th>
                                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Total Orders</th>
                                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Total Spent</th>
-                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Credit Status</th>
-                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Borrowed</th>
                                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Status</th>
                                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Actions</th>
                                 </tr>
                             </thead>
-                            <tbody class="divide-y divide-gray-100">
-                                <?php foreach ($customers as $customer): ?>
-                                <tr class="hover:bg-gray-50 transition-colors">
-                                    <td class="px-6 py-4 whitespace-nowrap">
-                                        <div class="flex items-center">
-                                            <div class="w-10 h-10 bg-primary rounded-full flex items-center justify-center text-white font-semibold mr-3">
-                                                <?php echo strtoupper(substr($customer['name'], 0, 1)) . strtoupper(substr($customer['name'], strpos($customer['name'], ' ') + 1, 1)); ?>
+                            <tbody id="customersTableBody" class="divide-y divide-gray-100">
+                                <?php if (empty($customers)): ?>
+                                    <tr>
+                                        <td colspan="6" class="px-6 py-8 text-center text-gray-500">
+                                            No customers found
+                                        </td>
+                                    </tr>
+                                <?php else: ?>
+                                    <?php foreach ($customers as $customer): ?>
+                                    <tr class="hover:bg-gray-50 transition-colors" data-customer-id="<?php echo $customer['id']; ?>">
+                                        <td class="px-6 py-4 whitespace-nowrap">
+                                            <div class="flex items-center">
+                                                <div class="w-10 h-10 bg-primary rounded-full flex items-center justify-center text-white font-semibold mr-3">
+                                                    <?php 
+                                                    $nameParts = explode(' ', $customer['name']);
+                                                    $initials = strtoupper(substr($nameParts[0], 0, 1));
+                                                    if (count($nameParts) > 1) {
+                                                        $initials .= strtoupper(substr(end($nameParts), 0, 1));
+                                                    }
+                                                    echo $initials;
+                                                    ?>
+                                                </div>
+                                                <div>
+                                                    <p class="text-sm font-medium text-gray-800"><?php echo htmlspecialchars($customer['name']); ?></p>
+                                                    <p class="text-xs text-gray-500">ID: CUST-<?php echo str_pad($customer['id'], 3, '0', STR_PAD_LEFT); ?></p>
+                                                </div>
                                             </div>
-                                            <div>
-                                                <p class="text-sm font-medium text-gray-800"><?php echo $customer['name']; ?></p>
-                                                <p class="text-xs text-gray-500"><?php echo $customer['email']; ?></p>
+                                        </td>
+                                        <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-600">
+                                            <?php echo htmlspecialchars($customer['phone'] ?: 'No phone'); ?>
+                                        </td>
+                                        <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-600"><?php echo htmlspecialchars($customer['address'] ?: 'No address'); ?></td>
+                                        <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-600"><?php echo $customer['total_orders']; ?></td>
+                                        <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-800">₱<?php echo number_format($customer['total_spent'], 2); ?></td>
+                                        <td class="px-6 py-4 whitespace-nowrap">
+                                            <?php if ($customer['is_active']): ?>
+                                                <span class="px-3 py-1 text-xs font-medium bg-green-100 text-green-700 rounded-full">Active</span>
+                                            <?php else: ?>
+                                                <span class="px-3 py-1 text-xs font-medium bg-gray-100 text-gray-700 rounded-full">Inactive</span>
+                                            <?php endif; ?>
+                                        </td>
+                                        <td class="px-6 py-4 whitespace-nowrap text-sm">
+                                            <div class="flex items-center space-x-2">
+                                                <button onclick="viewCustomerDetails('<?php echo $customer['id']; ?>')" class="p-2 text-blue-600 hover:bg-blue-50 rounded-lg transition-colors" title="View Details">
+                                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path>
+                                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"></path>
+                                                    </svg>
+                                                </button>
+                                                <button onclick="viewPurchaseHistory('<?php echo $customer['id']; ?>')" class="p-2 text-green-600 hover:bg-green-50 rounded-lg transition-colors" title="Purchase History">
+                                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"></path>
+                                                    </svg>
+                                                </button>
+                                                <button onclick="editCustomer('<?php echo $customer['id']; ?>')" class="p-2 text-purple-600 hover:bg-purple-50 rounded-lg transition-colors" title="Edit Customer">
+                                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"></path>
+                                                    </svg>
+                                                </button>
                                             </div>
-                                        </div>
-                                    </td>
-                                    <td class="px-6 py-4 whitespace-nowrap">
-                                        <?php if ($customer['type'] === 'Residential'): ?>
-                                            <span class="px-3 py-1 text-xs font-medium bg-blue-100 text-blue-700 rounded-full">Residential</span>
-                                        <?php elseif ($customer['type'] === 'Commercial'): ?>
-                                            <span class="px-3 py-1 text-xs font-medium bg-purple-100 text-purple-700 rounded-full">Commercial</span>
-                                        <?php else: ?>
-                                            <span class="px-3 py-1 text-xs font-medium bg-yellow-100 text-yellow-700 rounded-full">VIP</span>
-                                        <?php endif; ?>
-                                    </td>
-                                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-600"><?php echo $customer['branch']; ?></td>
-                                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-600"><?php echo $customer['total_orders']; ?></td>
-                                    <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-800">₱<?php echo number_format($customer['total_spent']); ?></td>
-                                    <td class="px-6 py-4 whitespace-nowrap">
-                                        <?php if ($customer['credit_status'] === 'Approved'): ?>
-                                            <span class="px-3 py-1 text-xs font-medium bg-green-100 text-green-700 rounded-full">Approved</span>
-                                        <?php elseif ($customer['credit_status'] === 'Pending'): ?>
-                                            <span class="px-3 py-1 text-xs font-medium bg-yellow-100 text-yellow-700 rounded-full">Pending</span>
-                                        <?php else: ?>
-                                            <span class="px-3 py-1 text-xs font-medium bg-gray-100 text-gray-700 rounded-full">None</span>
-                                        <?php endif; ?>
-                                    </td>
-                                    <td class="px-6 py-4 whitespace-nowrap text-sm font-medium <?php echo $customer['borrowed_cylinders'] > 0 ? 'text-orange-600' : 'text-gray-600'; ?>">
-                                        <?php echo $customer['borrowed_cylinders']; ?> cylinders
-                                    </td>
-                                    <td class="px-6 py-4 whitespace-nowrap">
-                                        <?php if ($customer['status'] === 'Active'): ?>
-                                            <span class="px-3 py-1 text-xs font-medium bg-green-100 text-green-700 rounded-full">Active</span>
-                                        <?php elseif ($customer['status'] === 'Pending'): ?>
-                                            <span class="px-3 py-1 text-xs font-medium bg-yellow-100 text-yellow-700 rounded-full">Pending</span>
-                                        <?php else: ?>
-                                            <span class="px-3 py-1 text-xs font-medium bg-gray-100 text-gray-700 rounded-full">Inactive</span>
-                                        <?php endif; ?>
-                                    </td>
-                                    <td class="px-6 py-4 whitespace-nowrap text-sm">
-                                        <div class="flex items-center space-x-2">
-                                            <button onclick="viewCustomerDetails('<?php echo $customer['id']; ?>')" class="p-2 text-blue-600 hover:bg-blue-50 rounded-lg transition-colors" title="View Details">
-                                                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path>
-                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"></path>
-                                                </svg>
-                                            </button>
-                                            <button onclick="viewPurchaseHistory('<?php echo $customer['id']; ?>')" class="p-2 text-green-600 hover:bg-green-50 rounded-lg transition-colors" title="Purchase History">
-                                                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"></path>
-                                                </svg>
-                                            </button>
-                                            <button onclick="manageCredit('<?php echo $customer['id']; ?>')" class="p-2 text-purple-600 hover:bg-purple-50 rounded-lg transition-colors" title="Manage Credit">
-                                                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z"></path>
-                                                </svg>
-                                            </button>
-                                            <button onclick="viewBorrowedCylinders('<?php echo $customer['id']; ?>')" class="p-2 text-orange-600 hover:bg-orange-50 rounded-lg transition-colors" title="Borrowed Cylinders">
-                                                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4"></path>
-                                                </svg>
-                                            </button>
-                                        </div>
-                                    </td>
-                                </tr>
-                                <?php endforeach; ?>
+                                        </td>
+                                    </tr>
+                                    <?php endforeach; ?>
+                                <?php endif; ?>
                             </tbody>
                         </table>
-                    </div>
-                </div>
-
-                <!-- Credit/Utang Management Section -->
-                <div class="bg-white rounded-2xl shadow-sm mb-6 fade-in">
-                    <div class="p-6 border-b border-gray-100 flex items-center justify-between">
-                        <h3 class="text-lg font-semibold text-gray-800">Credit / Utang Management</h3>
-                        <span class="text-sm text-orange-600 font-medium">Pending Approvals: 2</span>
-                    </div>
-                    <div class="p-6">
-                        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                            <div class="border border-yellow-200 rounded-xl p-4 bg-yellow-50">
-                                <div class="flex items-center justify-between mb-2">
-                                    <span class="text-sm font-medium text-yellow-800">Sarah Martinez</span>
-                                    <span class="text-xs bg-yellow-200 text-yellow-700 px-2 py-1 rounded-full">Pending</span>
-                                </div>
-                                <p class="text-xs text-yellow-600">₱5,000 credit request</p>
-                                <div class="flex items-center space-x-2 mt-3">
-                                    <button onclick="approveCredit('CUST-002')" class="flex-1 px-3 py-1.5 bg-green-600 text-white text-xs font-medium rounded-lg hover:bg-green-700 transition-colors">
-                                        Approve
-                                    </button>
-                                    <button onclick="rejectCredit('CUST-002')" class="flex-1 px-3 py-1.5 bg-red-600 text-white text-xs font-medium rounded-lg hover:bg-red-700 transition-colors">
-                                        Reject
-                                    </button>
-                                </div>
-                            </div>
-                            <div class="border border-yellow-200 rounded-xl p-4 bg-yellow-50">
-                                <div class="flex items-center justify-between mb-2">
-                                    <span class="text-sm font-medium text-yellow-800">Michael Brown</span>
-                                    <span class="text-xs bg-yellow-200 text-yellow-700 px-2 py-1 rounded-full">Pending</span>
-                                </div>
-                                <p class="text-xs text-yellow-600">₱8,000 credit request</p>
-                                <div class="flex items-center space-x-2 mt-3">
-                                    <button onclick="approveCredit('CUST-005')" class="flex-1 px-3 py-1.5 bg-green-600 text-white text-xs font-medium rounded-lg hover:bg-green-700 transition-colors">
-                                        Approve
-                                    </button>
-                                    <button onclick="rejectCredit('CUST-005')" class="flex-1 px-3 py-1.5 bg-red-600 text-white text-xs font-medium rounded-lg hover:bg-red-700 transition-colors">
-                                        Reject
-                                    </button>
-                                </div>
-                            </div>
-                            <div class="border border-green-200 rounded-xl p-4 bg-green-50">
-                                <div class="flex items-center justify-between mb-2">
-                                    <span class="text-sm font-medium text-green-800">Robert Johnson</span>
-                                    <span class="text-xs bg-green-200 text-green-700 px-2 py-1 rounded-full">Approved</span>
-                                </div>
-                                <p class="text-xs text-green-600">₱15,000 credit limit</p>
-                                <p class="text-xs text-green-500 mt-1">Remaining: ₱12,500</p>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Borrowed Cylinders Section -->
-                <div class="bg-white rounded-2xl shadow-sm fade-in">
-                    <div class="p-6 border-b border-gray-100 flex items-center justify-between">
-                        <h3 class="text-lg font-semibold text-gray-800">Borrowed Cylinders</h3>
-                        <span class="text-sm text-orange-600 font-medium">Total Borrowed: 8</span>
-                    </div>
-                    <div class="p-6">
-                        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                            <div class="border border-orange-200 rounded-xl p-4 bg-orange-50">
-                                <div class="flex items-center justify-between mb-2">
-                                    <span class="text-sm font-medium text-orange-800">Sarah Martinez</span>
-                                    <span class="text-xs bg-orange-200 text-orange-700 px-2 py-1 rounded-full">2 cylinders</span>
-                                </div>
-                                <p class="text-xs text-orange-600">11kg LPG Cylinder x2</p>
-                                <p class="text-xs text-orange-500 mt-1">Borrowed: Jan 10, 2024</p>
-                                <button onclick="returnCylinder('CUST-002')" class="mt-3 w-full px-3 py-1.5 bg-orange-600 text-white text-xs font-medium rounded-lg hover:bg-orange-700 transition-colors">
-                                    Mark Returned
-                                </button>
-                            </div>
-                            <div class="border border-orange-200 rounded-xl p-4 bg-orange-50">
-                                <div class="flex items-center justify-between mb-2">
-                                    <span class="text-sm font-medium text-orange-800">Robert Johnson</span>
-                                    <span class="text-xs bg-orange-200 text-orange-700 px-2 py-1 rounded-full">5 cylinders</span>
-                                </div>
-                                <p class="text-xs text-orange-600">Mixed sizes (11kg, 22kg)</p>
-                                <p class="text-xs text-orange-500 mt-1">Borrowed: Jan 5, 2024</p>
-                                <button onclick="returnCylinder('CUST-003')" class="mt-3 w-full px-3 py-1.5 bg-orange-600 text-white text-xs font-medium rounded-lg hover:bg-orange-700 transition-colors">
-                                    Mark Returned
-                                </button>
-                            </div>
-                            <div class="border border-orange-200 rounded-xl p-4 bg-orange-50">
-                                <div class="flex items-center justify-between mb-2">
-                                    <span class="text-sm font-medium text-orange-800">Emily Wilson</span>
-                                    <span class="text-xs bg-orange-200 text-orange-700 px-2 py-1 rounded-full">1 cylinder</span>
-                                </div>
-                                <p class="text-xs text-orange-600">11kg LPG Cylinder x1</p>
-                                <p class="text-xs text-orange-500 mt-1">Borrowed: Jan 12, 2024</p>
-                                <button onclick="returnCylinder('CUST-004')" class="mt-3 w-full px-3 py-1.5 bg-orange-600 text-white text-xs font-medium rounded-lg hover:bg-orange-700 transition-colors">
-                                    Mark Returned
-                                </button>
-                            </div>
-                        </div>
                     </div>
                 </div>
             </main>
@@ -447,6 +466,9 @@ $purchaseHistory = [
     </div>
 
     <script>
+        // Global variables
+        let searchTimeout = null;
+        
         // Toggle User Menu
         function toggleUserMenu() {
             const userMenu = document.getElementById('userMenu');
@@ -457,7 +479,7 @@ $purchaseHistory = [
         document.addEventListener('click', (e) => {
             const userMenu = document.getElementById('userMenu');
             const userButton = e.target.closest('button[onclick="toggleUserMenu()"]');
-            if (!userButton && !userMenu.contains(e.target)) {
+            if (!userButton && userMenu && !userMenu.contains(e.target)) {
                 userMenu.classList.add('hidden');
             }
         });
@@ -467,17 +489,167 @@ $purchaseHistory = [
         const sidebar = document.getElementById('sidebar');
         const sidebarOverlay = document.getElementById('sidebarOverlay');
         
-        sidebarToggle.addEventListener('click', () => {
-            sidebar.classList.toggle('-translate-x-full');
-            sidebarOverlay.classList.toggle('hidden');
-        });
+        if (sidebarToggle) {
+            sidebarToggle.addEventListener('click', () => {
+                sidebar.classList.toggle('-translate-x-full');
+                sidebarOverlay.classList.toggle('hidden');
+            });
+        }
 
-        // Close sidebar when clicking on overlay
-        sidebarOverlay.addEventListener('click', () => {
-            sidebar.classList.add('-translate-x-full');
-            sidebarOverlay.classList.add('hidden');
-        });
+        if (sidebarOverlay) {
+            sidebarOverlay.addEventListener('click', () => {
+                sidebar.classList.add('-translate-x-full');
+                sidebarOverlay.classList.add('hidden');
+            });
+        }
 
+        // Filter customers
+        function filterCustomers() {
+            const search = document.getElementById('searchCustomer').value;
+            const branchId = document.getElementById('customerBranch').value;
+            
+            if (searchTimeout) {
+                clearTimeout(searchTimeout);
+            }
+            
+            searchTimeout = setTimeout(() => {
+                showLoading();
+                fetch(window.location.href, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/x-www-form-urlencoded',
+                        'X-Requested-With': 'XMLHttpRequest'
+                    },
+                    body: `action=filter_customers&search=${encodeURIComponent(search)}&branch_id=${branchId}`
+                })
+                .then(response => response.json())
+                .then(data => {
+                    if (data.success) {
+                        updateCustomerTable(data.customers);
+                    }
+                    hideLoading();
+                })
+                .catch(error => {
+                    console.error('Error:', error);
+                    hideLoading();
+                    Swal.fire({
+                        icon: 'error',
+                        title: 'Error',
+                        text: 'Failed to filter customers',
+                        confirmButtonColor: '#1877f2'
+                    });
+                });
+            }, 300);
+        }
+        
+        // Refresh customer list
+        function refreshCustomerList() {
+            document.getElementById('searchCustomer').value = '';
+            document.getElementById('customerBranch').value = '';
+            filterCustomers();
+        }
+        
+        // Update customer table
+        function updateCustomerTable(customers) {
+            const tbody = document.getElementById('customersTableBody');
+            
+            if (!customers || customers.length === 0) {
+                tbody.innerHTML = `
+                    <tr>
+                        <td colspan="6" class="px-6 py-8 text-center text-gray-500">
+                            No customers found
+                        </td>
+                    </tr>
+                `;
+                return;
+            }
+            
+            tbody.innerHTML = customers.map(customer => {
+                const initials = customer.name.split(' ').map(n => n[0]).join('').toUpperCase().substring(0, 2);
+                const statusClass = customer.is_active ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-700';
+                const statusText = customer.is_active ? 'Active' : 'Inactive';
+                const phoneDisplay = customer.phone || 'No phone';
+                const phone = customer.phone || 'No phone';
+                const address = customer.address || 'No address';
+                
+                return `
+                    <tr class="hover:bg-gray-50 transition-colors" data-customer-id="${customer.id}">
+                        <td class="px-6 py-4 whitespace-nowrap">
+                            <div class="flex items-center">
+                                <div class="w-10 h-10 bg-primary rounded-full flex items-center justify-center text-white font-semibold mr-3">
+                                    ${initials}
+                                </div>
+                                <div>
+                                    <p class="text-sm font-medium text-gray-800">${escapeHtml(customer.name)}</p>
+                                    <p class="text-xs text-gray-500">ID: CUST-${String(customer.id).padStart(3, '0')}</p>
+                                </div>
+                            </div>
+                        </td>
+                        <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-600">${escapeHtml(phone)}</td>
+                        <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-600">${escapeHtml(address)}</td>
+                        <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-600">${customer.total_orders || 0}</td>
+                        <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-800">₱${formatNumber(customer.total_spent || 0, 2)}</td>
+                        <td class="px-6 py-4 whitespace-nowrap">
+                            <span class="px-3 py-1 text-xs font-medium ${statusClass} rounded-full">${statusText}</span>
+                        </td>
+                        <td class="px-6 py-4 whitespace-nowrap text-sm">
+                            <div class="flex items-center space-x-2">
+                                <button onclick="viewCustomerDetails('${customer.id}')" class="p-2 text-blue-600 hover:bg-blue-50 rounded-lg transition-colors" title="View Details">
+                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path>
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"></path>
+                                    </svg>
+                                </button>
+                                <button onclick="viewPurchaseHistory('${customer.id}')" class="p-2 text-green-600 hover:bg-green-50 rounded-lg transition-colors" title="Purchase History">
+                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"></path>
+                                    </svg>
+                                </button>
+                                <button onclick="editCustomer('${customer.id}')" class="p-2 text-purple-600 hover:bg-purple-50 rounded-lg transition-colors" title="Edit Customer">
+                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"></path>
+                                    </svg>
+                                </button>
+                            </div>
+                        </td>
+                    </tr>
+                `;
+            }).join('');
+        }
+        
+        // Helper functions
+        function escapeHtml(str) {
+            if (!str) return '';
+            return str.replace(/[&<>]/g, function(m) {
+                if (m === '&') return '&amp;';
+                if (m === '<') return '&lt;';
+                if (m === '>') return '&gt;';
+                return m;
+            });
+        }
+        
+        function formatNumber(num, decimals = 2) {
+            return Number(num).toFixed(decimals).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+        }
+        
+        function showLoading() {
+            const tbody = document.getElementById('customersTableBody');
+            if (tbody && tbody.children.length === 1) {
+                tbody.innerHTML = `
+                    <tr>
+                        <td colspan="7" class="px-6 py-8 text-center">
+                            <div class="loading-spinner mx-auto"></div>
+                            <p class="mt-2 text-gray-500">Loading...</p>
+                        </td>
+                    </tr>
+                `;
+            }
+        }
+        
+        function hideLoading() {
+            // Loading will be replaced by actual data
+        }
+        
         // Add Customer Modal
         function openAddCustomerModal() {
             Swal.fire({
@@ -487,43 +659,23 @@ $purchaseHistory = [
                     <div class="text-left">
                         <div class="grid grid-cols-2 gap-4">
                             <div class="mb-4">
-                                <label class="block text-sm font-medium text-gray-700 mb-2">Full Name</label>
+                                <label class="block text-sm font-medium text-gray-700 mb-2">Full Name *</label>
                                 <input type="text" id="customerName" placeholder="Enter full name" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
-                            </div>
-                            <div class="mb-4">
-                                <label class="block text-sm font-medium text-gray-700 mb-2">Email</label>
-                                <input type="email" id="customerEmail" placeholder="Enter email" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
                             </div>
                             <div class="mb-4">
                                 <label class="block text-sm font-medium text-gray-700 mb-2">Phone Number</label>
                                 <input type="text" id="customerPhone" placeholder="Enter phone number" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
                             </div>
                             <div class="mb-4">
-                                <label class="block text-sm font-medium text-gray-700 mb-2">Branch</label>
-                                <select id="customerBranchAdd" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
-                                    <option value="">Select branch</option>
-                                    <option value="main">Main Branch</option>
-                                    <option value="branch_a">Branch A</option>
-                                    <option value="branch_b">Branch B</option>
-                                    <option value="branch_c">Branch C</option>
-                                    <option value="branch_d">Branch D</option>
-                                </select>
+                                <label class="block text-sm font-medium text-gray-700 mb-2">Email</label>
+                                <input type="email" id="customerEmail" placeholder="Enter email" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
                             </div>
                             <div class="mb-4">
                                 <label class="block text-sm font-medium text-gray-700 mb-2">Customer Type</label>
                                 <select id="customerType" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
-                                    <option value="">Select type</option>
-                                    <option value="residential">Residential</option>
-                                    <option value="commercial">Commercial</option>
-                                    <option value="vip">VIP</option>
-                                </select>
-                            </div>
-                            <div class="mb-4">
-                                <label class="block text-sm font-medium text-gray-700 mb-2">Status</label>
-                                <select id="customerStatus" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
-                                    <option value="active">Active</option>
-                                    <option value="pending">Pending</option>
-                                    <option value="inactive">Inactive</option>
+                                    <option value="Residential">Residential</option>
+                                    <option value="Commercial">Commercial</option>
+                                    <option value="VIP">VIP</option>
                                 </select>
                             </div>
                         </div>
@@ -545,389 +697,347 @@ $purchaseHistory = [
                 },
                 preConfirm: () => {
                     const name = document.getElementById('customerName').value;
-                    const email = document.getElementById('customerEmail').value;
-                    const phone = document.getElementById('customerPhone').value;
-                    const branch = document.getElementById('customerBranchAdd').value;
-                    const type = document.getElementById('customerType').value;
-
-                    if (!name || !email || !phone || !branch || !type) {
-                        Swal.showValidationMessage('Please fill in all required fields');
+                    if (!name) {
+                        Swal.showValidationMessage('Please enter customer name');
                         return false;
                     }
-
-                    return { name, email, phone, branch, type };
+                    
+                    return {
+                        name: name,
+                        phone: document.getElementById('customerPhone').value,
+                        email: document.getElementById('customerEmail').value,
+                        address: document.getElementById('customerAddress').value,
+                        customer_type: document.getElementById('customerType').value
+                    };
                 }
             }).then((result) => {
                 if (result.isConfirmed) {
-                    Swal.fire({
-                        icon: 'success',
-                        title: 'Customer Added!',
-                        text: 'The customer has been added successfully.',
-                        confirmButtonColor: '#16a34a',
-                        customClass: {
-                            popup: 'rounded-2xl',
-                            confirmButton: 'rounded-xl px-6 py-2.5 text-sm font-medium'
+                    const formData = new URLSearchParams();
+                    formData.append('action', 'add_customer');
+                    formData.append('name', result.value.name);
+                    formData.append('phone', result.value.phone);
+                    formData.append('email', result.value.email);
+                    formData.append('address', result.value.address);
+                    formData.append('customer_type', result.value.customer_type);
+                    
+                    fetch(window.location.href, {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/x-www-form-urlencoded',
+                            'X-Requested-With': 'XMLHttpRequest'
+                        },
+                        body: formData.toString()
+                    })
+                    .then(response => response.json())
+                    .then(data => {
+                        if (data.success) {
+                            Swal.fire({
+                                icon: 'success',
+                                title: 'Customer Added!',
+                                text: data.message,
+                                confirmButtonColor: '#16a34a'
+                            });
+                            refreshCustomerList();
+                        } else {
+                            Swal.fire({
+                                icon: 'error',
+                                title: 'Error',
+                                text: data.message,
+                                confirmButtonColor: '#dc2626'
+                            });
                         }
+                    })
+                    .catch(error => {
+                        Swal.fire({
+                            icon: 'error',
+                            title: 'Error',
+                            text: 'Failed to add customer',
+                            confirmButtonColor: '#dc2626'
+                        });
                     });
                 }
             });
         }
-
-        // Edit Customer Modal
-        function openEditCustomerModal() {
-            Swal.fire({
-                title: 'Edit Customer',
-                html: `
-                    <div class="text-left">
-                        <div class="mb-4">
-                            <label class="block text-sm font-medium text-gray-700 mb-2">Select Customer</label>
-                            <select id="editCustomerSelect" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
-                                <option value="">Select customer</option>
-                                <option value="CUST-001">John Doe</option>
-                                <option value="CUST-002">Sarah Martinez</option>
-                                <option value="CUST-003">Robert Johnson</option>
-                                <option value="CUST-004">Emily Wilson</option>
-                                <option value="CUST-005">Michael Brown</option>
-                            </select>
-                        </div>
-                        <div class="mb-4">
-                            <label class="block text-sm font-medium text-gray-700 mb-2">Full Name</label>
-                            <input type="text" id="editCustomerName" placeholder="Enter full name" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
-                        </div>
-                        <div class="mb-4">
-                            <label class="block text-sm font-medium text-gray-700 mb-2">Email</label>
-                            <input type="email" id="editCustomerEmail" placeholder="Enter email" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
-                        </div>
-                        <div class="mb-4">
-                            <label class="block text-sm font-medium text-gray-700 mb-2">Phone Number</label>
-                            <input type="text" id="editCustomerPhone" placeholder="Enter phone number" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
-                        </div>
-                        <div class="mb-4">
-                            <label class="block text-sm font-medium text-gray-700 mb-2">Status</label>
-                            <select id="editCustomerStatus" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
-                                <option value="active">Active</option>
-                                <option value="pending">Pending</option>
-                                <option value="inactive">Inactive</option>
-                            </select>
-                        </div>
-                    </div>
-                `,
-                showCancelButton: true,
-                confirmButtonText: 'Update Customer',
-                cancelButtonText: 'Cancel',
-                confirmButtonColor: '#2563eb',
-                cancelButtonColor: '#6b7280',
-                customClass: {
-                    popup: 'rounded-2xl',
-                    confirmButton: 'rounded-xl px-6 py-2.5 text-sm font-medium',
-                    cancelButton: 'rounded-xl px-6 py-2.5 text-sm font-medium'
+        
+        // Edit Customer
+        function editCustomer(customerId) {
+            // First fetch customer details
+            const formData = new URLSearchParams();
+            formData.append('action', 'get_customer_details');
+            formData.append('customer_id', customerId);
+            
+            fetch(window.location.href, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                    'X-Requested-With': 'XMLHttpRequest'
                 },
-                preConfirm: () => {
-                    const customer = document.getElementById('editCustomerSelect').value;
-                    const name = document.getElementById('editCustomerName').value;
-                    const email = document.getElementById('editCustomerEmail').value;
-                    const phone = document.getElementById('editCustomerPhone').value;
-                    const status = document.getElementById('editCustomerStatus').value;
-
-                    if (!customer || !name || !email || !phone) {
-                        Swal.showValidationMessage('Please fill in all required fields');
-                        return false;
-                    }
-
-                    return { customer, name, email, phone, status };
-                }
-            }).then((result) => {
-                if (result.isConfirmed) {
+                body: formData.toString()
+            })
+            .then(response => response.json())
+            .then(data => {
+                if (data.success && data.customer) {
+                    const customer = data.customer;
+                    
                     Swal.fire({
-                        icon: 'success',
-                        title: 'Customer Updated!',
-                        text: 'The customer has been updated successfully.',
+                        title: 'Edit Customer',
+                        width: '800px',
+                        html: `
+                            <div class="text-left">
+                                <div class="grid grid-cols-2 gap-4">
+                                    <div class="mb-4">
+                                        <label class="block text-sm font-medium text-gray-700 mb-2">Full Name *</label>
+                                        <input type="text" id="editCustomerName" value="${escapeHtml(customer.name)}" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
+                                    </div>
+                                    <div class="mb-4">
+                                        <label class="block text-sm font-medium text-gray-700 mb-2">Phone Number</label>
+                                        <input type="text" id="editCustomerPhone" value="${escapeHtml(customer.phone || '')}" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
+                                    </div>
+                                </div>
+                                <div class="mb-4">
+                                    <label class="block text-sm font-medium text-gray-700 mb-2">Address</label>
+                                    <textarea id="editCustomerAddress" rows="2" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30 resize-none">${escapeHtml(customer.address || '')}</textarea>
+                                </div>
+                                <div class="mb-4">
+                                    <label class="block text-sm font-medium text-gray-700 mb-2">Status</label>
+                                    <select id="editCustomerStatus" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
+                                        <option value="1" ${customer.is_active == 1 ? 'selected' : ''}>Active</option>
+                                        <option value="0" ${customer.is_active == 0 ? 'selected' : ''}>Inactive</option>
+                                    </select>
+                                </div>
+                            </div>
+                        `,
+                        showCancelButton: true,
+                        confirmButtonText: 'Update Customer',
+                        cancelButtonText: 'Cancel',
                         confirmButtonColor: '#2563eb',
-                        customClass: {
-                            popup: 'rounded-2xl',
-                            confirmButton: 'rounded-xl px-6 py-2.5 text-sm font-medium'
+                        cancelButtonColor: '#6b7280',
+                        preConfirm: () => {
+                            const name = document.getElementById('editCustomerName').value;
+                            if (!name) {
+                                Swal.showValidationMessage('Please enter customer name');
+                                return false;
+                            }
+                            
+                            return {
+                                name: name,
+                                phone: document.getElementById('editCustomerPhone').value,
+                                address: document.getElementById('editCustomerAddress').value,
+                                is_active: document.getElementById('editCustomerStatus').value
+                            };
                         }
+                    }).then((result) => {
+                        if (result.isConfirmed) {
+                            const updateData = new URLSearchParams();
+                            updateData.append('action', 'edit_customer');
+                            updateData.append('customer_id', customerId);
+                            updateData.append('name', result.value.name);
+                            updateData.append('phone', result.value.phone);
+                            updateData.append('address', result.value.address);
+                            updateData.append('is_active', result.value.is_active);
+                            
+                            fetch(window.location.href, {
+                                method: 'POST',
+                                headers: {
+                                    'Content-Type': 'application/x-www-form-urlencoded',
+                                    'X-Requested-With': 'XMLHttpRequest'
+                                },
+                                body: updateData.toString()
+                            })
+                            .then(response => response.json())
+                            .then(data => {
+                                if (data.success) {
+                                    Swal.fire({
+                                        icon: 'success',
+                                        title: 'Customer Updated!',
+                                        text: data.message,
+                                        confirmButtonColor: '#2563eb'
+                                    });
+                                    refreshCustomerList();
+                                } else {
+                                    Swal.fire({
+                                        icon: 'error',
+                                        title: 'Error',
+                                        text: data.message,
+                                        confirmButtonColor: '#dc2626'
+                                    });
+                                }
+                            });
+                        }
+                    });
+                } else {
+                    Swal.fire({
+                        icon: 'error',
+                        title: 'Error',
+                        text: 'Failed to load customer details',
+                        confirmButtonColor: '#dc2626'
                     });
                 }
             });
         }
-
+        
         // View Customer Details
-        function viewCustomerDetails(id) {
-            Swal.fire({
-                title: 'Customer Details',
-                html: `
-                    <div class="text-left">
-                        <div class="mb-4">
-                            <p class="text-sm font-medium text-gray-700">Customer ID:</p>
-                            <p class="text-sm text-gray-600">${id}</p>
-                        </div>
-                        <div class="mb-4">
-                            <p class="text-sm font-medium text-gray-700">Name:</p>
-                            <p class="text-sm text-gray-600">John Doe</p>
-                        </div>
-                        <div class="mb-4">
-                            <p class="text-sm font-medium text-gray-700">Email:</p>
-                            <p class="text-sm text-gray-600">john.doe@email.com</p>
-                        </div>
-                        <div class="mb-4">
-                            <p class="text-sm font-medium text-gray-700">Phone:</p>
-                            <p class="text-sm text-gray-600">09123456789</p>
-                        </div>
-                    </div>
-                `,
-                confirmButtonText: 'Close',
-                confirmButtonColor: '#1877f2',
-                customClass: {
-                    popup: 'rounded-2xl',
-                    confirmButton: 'rounded-xl px-6 py-2.5 text-sm font-medium'
-                }
-            });
-        }
-
-        // View Purchase History
-        function viewPurchaseHistory(id) {
-            Swal.fire({
-                title: 'Purchase History',
-                html: `
-                    <div class="text-left">
-                        <div class="space-y-3">
-                            <div class="flex items-center justify-between p-3 bg-gray-50 rounded-lg">
-                                <div>
-                                    <p class="text-sm font-medium text-gray-800">ORD-001</p>
-                                    <p class="text-xs text-gray-500">2024-01-15</p>
-                                </div>
-                                <div class="text-right">
-                                    <p class="text-sm text-gray-600">11kg LPG Cylinder x2</p>
-                                    <p class="text-xs font-medium text-gray-800">₱1,700</p>
-                                </div>
-                            </div>
-                            <div class="flex items-center justify-between p-3 bg-gray-50 rounded-lg">
-                                <div>
-                                    <p class="text-sm font-medium text-gray-800">ORD-002</p>
-                                    <p class="text-xs text-gray-500">2024-01-10</p>
-                                </div>
-                                <div class="text-right">
-                                    <p class="text-sm text-gray-600">22kg LPG Cylinder x1</p>
-                                    <p class="text-xs font-medium text-gray-800">₱1,200</p>
-                                </div>
-                            </div>
-                            <div class="flex items-center justify-between p-3 bg-gray-50 rounded-lg">
-                                <div>
-                                    <p class="text-sm font-medium text-gray-800">ORD-003</p>
-                                    <p class="text-xs text-gray-500">2024-01-05</p>
-                                </div>
-                                <div class="text-right">
-                                    <p class="text-sm text-gray-600">Gas Regulator x1</p>
-                                    <p class="text-xs font-medium text-gray-800">₱450</p>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                `,
-                confirmButtonText: 'Close',
-                confirmButtonColor: '#16a34a',
-                customClass: {
-                    popup: 'rounded-2xl',
-                    confirmButton: 'rounded-xl px-6 py-2.5 text-sm font-medium'
-                }
-            });
-        }
-
-        // Manage Credit
-        function manageCredit(id) {
-            Swal.fire({
-                title: 'Manage Credit / Utang',
-                html: `
-                    <div class="text-left">
-                        <div class="mb-4">
-                            <label class="block text-sm font-medium text-gray-700 mb-2">Credit Status</label>
-                            <select id="creditStatus" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
-                                <option value="none">None</option>
-                                <option value="pending">Pending</option>
-                                <option value="approved">Approved</option>
-                            </select>
-                        </div>
-                        <div class="mb-4">
-                            <label class="block text-sm font-medium text-gray-700 mb-2">Credit Limit (₱)</label>
-                            <input type="number" id="creditLimit" placeholder="Enter credit limit" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
-                        </div>
-                        <div class="mb-4">
-                            <label class="block text-sm font-medium text-gray-700 mb-2">Current Balance (₱)</label>
-                            <input type="number" id="creditBalance" placeholder="Enter current balance" class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30">
-                        </div>
-                        <div class="mb-4">
-                            <label class="block text-sm font-medium text-gray-700 mb-2">Remarks</label>
-                            <textarea id="creditRemarks" rows="2" placeholder="Optional remarks..." class="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30 resize-none"></textarea>
-                        </div>
-                    </div>
-                `,
-                showCancelButton: true,
-                confirmButtonText: 'Update Credit',
-                cancelButtonText: 'Cancel',
-                confirmButtonColor: '#9333ea',
-                cancelButtonColor: '#6b7280',
-                customClass: {
-                    popup: 'rounded-2xl',
-                    confirmButton: 'rounded-xl px-6 py-2.5 text-sm font-medium',
-                    cancelButton: 'rounded-xl px-6 py-2.5 text-sm font-medium'
+        function viewCustomerDetails(customerId) {
+            const formData = new URLSearchParams();
+            formData.append('action', 'get_customer_details');
+            formData.append('customer_id', customerId);
+            
+            fetch(window.location.href, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                    'X-Requested-With': 'XMLHttpRequest'
                 },
-                preConfirm: () => {
-                    const status = document.getElementById('creditStatus').value;
-                    const limit = document.getElementById('creditLimit').value;
-                    const balance = document.getElementById('creditBalance').value;
-
-                    if (!status || !limit || !balance) {
-                        Swal.showValidationMessage('Please fill in all required fields');
-                        return false;
+                body: formData.toString()
+            })
+            .then(response => response.json())
+            .then(data => {
+                if (data.success && data.customer) {
+                    const customer = data.customer;
+                    let transactionsHtml = '';
+                    
+                    if (data.transactions && data.transactions.length > 0) {
+                        transactionsHtml = `
+                            <div class="mt-4">
+                                <h4 class="text-sm font-semibold text-gray-700 mb-2">Recent Transactions</h4>
+                                <div class="space-y-2">
+                                    ${data.transactions.map(t => `
+                                        <div class="flex justify-between items-center p-2 bg-gray-50 rounded-lg">
+                                            <div>
+                                                <p class="text-xs font-medium text-gray-800">${escapeHtml(t.transaction_id)}</p>
+                                                <p class="text-xs text-gray-500">${new Date(t.created_at).toLocaleDateString()}</p>
+                                            </div>
+                                            <div class="text-right">
+                                                <p class="text-xs font-medium text-gray-800">₱${formatNumber(t.total_amount)}</p>
+                                                <p class="text-xs text-gray-500">${escapeHtml(t.payment_type)}</p>
+                                            </div>
+                                        </div>
+                                    `).join('')}
+                                </div>
+                            </div>
+                        `;
                     }
-
-                    return { status, limit, balance };
-                }
-            }).then((result) => {
-                if (result.isConfirmed) {
+                    
                     Swal.fire({
-                        icon: 'success',
-                        title: 'Credit Updated!',
-                        text: 'Credit information has been updated.',
-                        confirmButtonColor: '#9333ea',
+                        title: 'Customer Details',
+                        width: '600px',
+                        html: `
+                            <div class="text-left">
+                                <div class="mb-4">
+                                    <p class="text-sm font-medium text-gray-700">Customer ID:</p>
+                                    <p class="text-sm text-gray-600">${customer.id}</p>
+                                </div>
+                                <div class="mb-4">
+                                    <p class="text-sm font-medium text-gray-700">Name:</p>
+                                    <p class="text-sm text-gray-600">${escapeHtml(customer.name)}</p>
+                                </div>
+                                <div class="mb-4">
+                                    <p class="text-sm font-medium text-gray-700">Phone:</p>
+                                    <p class="text-sm text-gray-600">${escapeHtml(customer.phone || 'N/A')}</p>
+                                </div>
+                                <div class="mb-4">
+                                    <p class="text-sm font-medium text-gray-700">Address:</p>
+                                    <p class="text-sm text-gray-600">${escapeHtml(customer.address || 'N/A')}</p>
+                                </div>
+                                <div class="mb-4">
+                                    <p class="text-sm font-medium text-gray-700">Total Orders:</p>
+                                    <p class="text-sm text-gray-600">${customer.total_orders || 0}</p>
+                                </div>
+                                <div class="mb-4">
+                                    <p class="text-sm font-medium text-gray-700">Total Spent:</p>
+                                    <p class="text-sm font-medium text-green-600">₱${formatNumber(customer.total_spent || 0)}</p>
+                                </div>
+                                <div class="mb-4">
+                                    <p class="text-sm font-medium text-gray-700">Status:</p>
+                                    <p class="text-sm ${customer.is_active ? 'text-green-600' : 'text-red-600'}">${customer.is_active ? 'Active' : 'Inactive'}</p>
+                                </div>
+                                ${transactionsHtml}
+                            </div>
+                        `,
+                        confirmButtonText: 'Close',
+                        confirmButtonColor: '#1877f2',
                         customClass: {
                             popup: 'rounded-2xl',
                             confirmButton: 'rounded-xl px-6 py-2.5 text-sm font-medium'
                         }
                     });
-                }
-            });
-        }
-
-        // View Borrowed Cylinders
-        function viewBorrowedCylinders(id) {
-            Swal.fire({
-                title: 'Borrowed Cylinders',
-                html: `
-                    <div class="text-left">
-                        <div class="space-y-3">
-                            <div class="flex items-center justify-between p-3 bg-orange-50 rounded-lg border border-orange-200">
-                                <div>
-                                    <p class="text-sm font-medium text-orange-800">11kg LPG Cylinder</p>
-                                    <p class="text-xs text-orange-600">Borrowed: Jan 10, 2024</p>
-                                </div>
-                                <span class="text-xs bg-orange-200 text-orange-700 px-2 py-1 rounded-full">Pending Return</span>
-                            </div>
-                            <div class="flex items-center justify-between p-3 bg-orange-50 rounded-lg border border-orange-200">
-                                <div>
-                                    <p class="text-sm font-medium text-orange-800">22kg LPG Cylinder</p>
-                                    <p class="text-xs text-orange-600">Borrowed: Jan 5, 2024</p>
-                                </div>
-                                <span class="text-xs bg-orange-200 text-orange-700 px-2 py-1 rounded-full">Pending Return</span>
-                            </div>
-                        </div>
-                    </div>
-                `,
-                confirmButtonText: 'Close',
-                confirmButtonColor: '#ea580c',
-                customClass: {
-                    popup: 'rounded-2xl',
-                    confirmButton: 'rounded-xl px-6 py-2.5 text-sm font-medium'
-                }
-            });
-        }
-
-        // Approve Credit
-        function approveCredit(id) {
-            Swal.fire({
-                title: 'Approve Credit',
-                text: 'Are you sure you want to approve this credit request?',
-                icon: 'question',
-                showCancelButton: true,
-                confirmButtonText: 'Yes, Approve',
-                cancelButtonText: 'Cancel',
-                confirmButtonColor: '#16a34a',
-                cancelButtonColor: '#6b7280',
-                customClass: {
-                    popup: 'rounded-2xl',
-                    confirmButton: 'rounded-xl px-6 py-2.5 text-sm font-medium',
-                    cancelButton: 'rounded-xl px-6 py-2.5 text-sm font-medium'
-                }
-            }).then((result) => {
-                if (result.isConfirmed) {
+                } else {
                     Swal.fire({
-                        icon: 'success',
-                        title: 'Credit Approved!',
-                        text: 'The credit request has been approved.',
+                        icon: 'error',
+                        title: 'Error',
+                        text: 'Failed to load customer details',
+                        confirmButtonColor: '#dc2626'
+                    });
+                }
+            });
+        }
+        
+        // View Purchase History
+        function viewPurchaseHistory(customerId) {
+            const formData = new URLSearchParams();
+            formData.append('action', 'get_purchase_history');
+            formData.append('customer_id', customerId);
+            
+            fetch(window.location.href, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                    'X-Requested-With': 'XMLHttpRequest'
+                },
+                body: formData.toString()
+            })
+            .then(response => response.json())
+            .then(data => {
+                if (data.success && data.history) {
+                    let historyHtml = '';
+                    
+                    if (data.history.length > 0) {
+                        historyHtml = `
+                            <div class="space-y-3">
+                                ${data.history.map(h => `
+                                    <div class="flex items-center justify-between p-3 bg-gray-50 rounded-lg">
+                                        <div class="flex-1">
+                                            <p class="text-sm font-medium text-gray-800">${escapeHtml(h.transaction_id)}</p>
+                                            <p class="text-xs text-gray-500">${new Date(h.created_at).toLocaleString()}</p>
+                                            <p class="text-xs text-gray-600 mt-1">${escapeHtml(h.items || 'No items')}</p>
+                                        </div>
+                                        <div class="text-right">
+                                            <p class="text-sm font-medium text-gray-800">₱${formatNumber(h.total_amount)}</p>
+                                            <p class="text-xs text-gray-500">${escapeHtml(h.payment_type)}</p>
+                                        </div>
+                                    </div>
+                                `).join('')}
+                            </div>
+                        `;
+                    } else {
+                        historyHtml = '<p class="text-center text-gray-500 py-4">No purchase history found</p>';
+                    }
+                    
+                    Swal.fire({
+                        title: 'Purchase History',
+                        width: '600px',
+                        html: historyHtml,
+                        confirmButtonText: 'Close',
                         confirmButtonColor: '#16a34a',
                         customClass: {
                             popup: 'rounded-2xl',
                             confirmButton: 'rounded-xl px-6 py-2.5 text-sm font-medium'
                         }
                     });
-                }
-            });
-        }
-
-        // Reject Credit
-        function rejectCredit(id) {
-            Swal.fire({
-                title: 'Reject Credit',
-                text: 'Are you sure you want to reject this credit request?',
-                icon: 'warning',
-                showCancelButton: true,
-                confirmButtonText: 'Yes, Reject',
-                cancelButtonText: 'Cancel',
-                confirmButtonColor: '#dc2626',
-                cancelButtonColor: '#6b7280',
-                customClass: {
-                    popup: 'rounded-2xl',
-                    confirmButton: 'rounded-xl px-6 py-2.5 text-sm font-medium',
-                    cancelButton: 'rounded-xl px-6 py-2.5 text-sm font-medium'
-                }
-            }).then((result) => {
-                if (result.isConfirmed) {
+                } else {
                     Swal.fire({
-                        icon: 'success',
-                        title: 'Credit Rejected',
-                        text: 'The credit request has been rejected.',
-                        confirmButtonColor: '#dc2626',
-                        customClass: {
-                            popup: 'rounded-2xl',
-                            confirmButton: 'rounded-xl px-6 py-2.5 text-sm font-medium'
-                        }
+                        icon: 'error',
+                        title: 'Error',
+                        text: 'Failed to load purchase history',
+                        confirmButtonColor: '#dc2626'
                     });
                 }
             });
         }
-
-        // Return Cylinder
-        function returnCylinder(id) {
-            Swal.fire({
-                title: 'Mark Cylinder Returned',
-                text: 'Are you sure you want to mark this cylinder as returned?',
-                icon: 'question',
-                showCancelButton: true,
-                confirmButtonText: 'Yes, Mark Returned',
-                cancelButtonText: 'Cancel',
-                confirmButtonColor: '#ea580c',
-                cancelButtonColor: '#6b7280',
-                customClass: {
-                    popup: 'rounded-2xl',
-                    confirmButton: 'rounded-xl px-6 py-2.5 text-sm font-medium',
-                    cancelButton: 'rounded-xl px-6 py-2.5 text-sm font-medium'
-                }
-            }).then((result) => {
-                if (result.isConfirmed) {
-                    Swal.fire({
-                        icon: 'success',
-                        title: 'Cylinder Returned!',
-                        text: 'The cylinder has been marked as returned.',
-                        confirmButtonColor: '#ea580c',
-                        customClass: {
-                            popup: 'rounded-2xl',
-                            confirmButton: 'rounded-xl px-6 py-2.5 text-sm font-medium'
-                        }
-                    });
-                }
-            });
-        }
+        
+        // Event listeners
+        document.getElementById('searchCustomer').addEventListener('input', filterCustomers);
+        document.getElementById('customerBranch').addEventListener('change', filterCustomers);
     </script>
 </body>
 </html>

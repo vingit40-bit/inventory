@@ -3,31 +3,152 @@ session_start();
 include 'config/connect.php';
 include 'config/auth.php';
 
+const CASHIER_BRANCH_MATCH_RADIUS_METERS = 30;
+const CASHIER_LOCATION_MAX_ACCURACY_METERS = 500;
+
+function calculateDistanceMeters($lat1, $lng1, $lat2, $lng2) {
+    $earthRadiusMeters = 6371000;
+    $lat1Rad = deg2rad((float) $lat1);
+    $lat2Rad = deg2rad((float) $lat2);
+    $deltaLat = deg2rad((float) $lat2 - (float) $lat1);
+    $deltaLng = deg2rad((float) $lng2 - (float) $lng1);
+
+    $a = sin($deltaLat / 2) * sin($deltaLat / 2)
+        + cos($lat1Rad) * cos($lat2Rad)
+        * sin($deltaLng / 2) * sin($deltaLng / 2);
+
+    return $earthRadiusMeters * (2 * atan2(sqrt($a), sqrt(1 - $a)));
+}
+
+function findClosestBranchByLocation($conn, $latitude, $longitude) {
+    $stmt = $conn->prepare("
+        SELECT id, branch_name, branch_code, branch_latitude, branch_longitude
+        FROM branches
+        WHERE status = 'active'
+          AND branch_latitude IS NOT NULL
+          AND branch_longitude IS NOT NULL
+    ");
+
+    if (!$stmt) {
+        return null;
+    }
+
+    $stmt->execute();
+    $result = $stmt->get_result();
+    $closestBranch = null;
+    $closestDistance = null;
+
+    while ($branch = $result->fetch_assoc()) {
+        $distance = calculateDistanceMeters(
+            $latitude,
+            $longitude,
+            $branch['branch_latitude'],
+            $branch['branch_longitude']
+        );
+
+        if ($closestDistance === null || $distance < $closestDistance) {
+            $closestDistance = $distance;
+            $closestBranch = $branch;
+            $closestBranch['distance_meters'] = $distance;
+        }
+    }
+
+    $stmt->close();
+
+    return $closestBranch;
+}
+
+$needsCashierLocation = false;
+
+function completeLogin($user, $branchId, $branchName, $loginLatitude = null, $loginLongitude = null, $loginAccuracy = null, $matchedBranch = null) {
+    session_regenerate_id(true);
+
+    $_SESSION['user_id'] = $user['id'];
+    $_SESSION['user_email'] = $user['email'];
+    $_SESSION['user_role'] = $user['role'];
+    $_SESSION['user_first_name'] = $user['first_name'];
+    $_SESSION['user_last_name'] = $user['last_name'];
+    $_SESSION['user_branch_id'] = (int) $branchId;
+    $_SESSION['user_branch_name'] = $branchName;
+    $_SESSION['user_name'] = trim(($user['first_name'] ?? '') . ' ' . ($user['last_name'] ?? ''));
+    $_SESSION['login_ip_address'] = $_SERVER['REMOTE_ADDR'] ?? '';
+    $_SESSION['login_latitude'] = is_numeric($loginLatitude) ? (float) $loginLatitude : null;
+    $_SESSION['login_longitude'] = is_numeric($loginLongitude) ? (float) $loginLongitude : null;
+    $_SESSION['login_location_accuracy_meters'] = is_numeric($loginAccuracy) ? (int) round((float) $loginAccuracy) : null;
+    $_SESSION['login_branch_match_distance_meters'] = isset($matchedBranch['distance_meters']) ? (int) round($matchedBranch['distance_meters']) : null;
+    $_SESSION['logged_in'] = true;
+
+    unset($_SESSION['pending_cashier_login_user']);
+
+    header('Location: ' . getRedirectUrl($user['role']));
+    exit();
+}
+
 // Handle form submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $email = $_POST['email'] ?? '';
+    $loginAction = $_POST['login_action'] ?? 'login';
+    $email = trim($_POST['email'] ?? '');
     $password = $_POST['password'] ?? '';
+    $loginLatitude = trim($_POST['login_latitude'] ?? '');
+    $loginLongitude = trim($_POST['login_longitude'] ?? '');
+    $loginAccuracy = trim($_POST['login_accuracy'] ?? '');
 
-    $user = authenticateUser($email, $password);
-    
-    if ($user) {
-        // Login successful
-        $_SESSION['user_id'] = $user['id'];
-        $_SESSION['user_email'] = $user['email'];
-        $_SESSION['user_role'] = $user['role'];
-        $_SESSION['user_first_name'] = $user['first_name'];
-        $_SESSION['user_last_name'] = $user['last_name'];
-        $_SESSION['user_branch_id'] = isset($user['branch_id']) ? (int) $user['branch_id'] : 0;
-        $_SESSION['user_branch_name'] = $user['branch_name'] ?? '';
-        $_SESSION['user_name'] = trim(($user['first_name'] ?? '') . ' ' . ($user['last_name'] ?? ''));
-        $_SESSION['logged_in'] = true;
-        
-        // Redirect to appropriate page
-        $redirectUrl = getRedirectUrl($user['role']);
-        header('Location: ' . $redirectUrl);
-        exit();
+    if ($loginAction === 'cashier_location_login') {
+        $user = $_SESSION['pending_cashier_login_user'] ?? null;
+
+        if (!$user || ($user['role'] ?? '') !== 'cashier') {
+            $error = 'Cashier login session expired. Please enter your email and password again.';
+        } else if (!is_numeric($loginLatitude) || !is_numeric($loginLongitude)) {
+            unset($_SESSION['pending_cashier_login_user']);
+            $error = 'Cashier login requires location access. Please allow location and try again.';
+        } else if (!is_numeric($loginAccuracy) || (float) $loginAccuracy > CASHIER_LOCATION_MAX_ACCURACY_METERS) {
+            unset($_SESSION['pending_cashier_login_user']);
+            $error = 'Your location is not accurate enough for cashier login. Please turn on precise location/GPS and try again.';
+        } else {
+            $matchedBranch = findClosestBranchByLocation($conn, (float) $loginLatitude, (float) $loginLongitude);
+            $matchDistance = isset($matchedBranch['distance_meters']) ? (float) $matchedBranch['distance_meters'] : null;
+
+            if (!$matchedBranch || $matchDistance === null || $matchDistance > CASHIER_BRANCH_MATCH_RADIUS_METERS) {
+                unset($_SESSION['pending_cashier_login_user']);
+                $nearestBranchText = $matchedBranch
+                    ? ' Nearest branch: ' . ($matchedBranch['branch_name'] ?? 'Unknown') . ' (' . (int) round($matchDistance) . 'm away).'
+                    : '';
+                $error = 'You are not within ' . CASHIER_BRANCH_MATCH_RADIUS_METERS . 'm of an active branch.' . $nearestBranchText;
+            } else {
+                completeLogin(
+                    $user,
+                    (int) $matchedBranch['id'],
+                    $matchedBranch['branch_name'] ?? '',
+                    $loginLatitude,
+                    $loginLongitude,
+                    $loginAccuracy,
+                    $matchedBranch
+                );
+            }
+        }
     } else {
-        $error = "Invalid email or password";
+        unset($_SESSION['pending_cashier_login_user']);
+
+        $user = authenticateUser($email, $password);
+
+        if ($user) {
+            if (($user['role'] ?? '') === 'cashier') {
+                $_SESSION['pending_cashier_login_user'] = $user;
+                $needsCashierLocation = true;
+            } else {
+                completeLogin(
+                    $user,
+                    isset($user['branch_id']) ? (int) $user['branch_id'] : 0,
+                    $user['branch_name'] ?? '',
+                    null,
+                    null,
+                    null,
+                    null
+                );
+            }
+        } else {
+            $error = "Invalid email or password";
+        }
     }
 }
 
@@ -182,6 +303,28 @@ checkAuthRedirect();
         .create-btn:hover {
             background-color: #36a420;
         }
+        .scan-qr-wrapper-mobile {
+            display: none;
+        }
+        .scan-qr-desktop {
+            text-align: center;
+            margin-top: 15px;
+        }
+        .scan-qr-btn {
+            display: inline-block;
+            background-color: #ff6b35;
+            color: white;
+            border: none;
+            border-radius: 6px;
+            font-size: 15px;
+            font-weight: bold;
+            padding: 10px 16px;
+            text-decoration: none;
+            transition: background-color 0.2s;
+        }
+        .scan-qr-btn:hover {
+            background-color: #e55a2b;
+        }
         .create-page-text {
             text-align: center;
             font-size: 14px;
@@ -204,6 +347,14 @@ checkAuthRedirect();
             border-radius: 6px;
             font-size: 14px;
             margin-bottom: 16px;
+            text-align: center;
+        }
+        .location-message {
+            color: #606770;
+            font-size: 13px;
+            line-height: 1.4;
+            margin-bottom: 12px;
+            min-height: 18px;
             text-align: center;
         }
         @media (max-width: 900px) {
@@ -277,6 +428,18 @@ checkAuthRedirect();
                 font-size: 13px;
                 margin-top: 14px;
             }
+            .scan-qr-wrapper-mobile {
+                display: block;
+                text-align: right;
+                margin-bottom: 8px;
+            }
+            .scan-qr-desktop {
+                display: none;
+            }
+            .scan-qr-btn {
+                font-size: 14px;
+                padding: 8px 14px;
+            }
         }
     </style>
 </head>
@@ -288,10 +451,18 @@ checkAuthRedirect();
         <div class="right-section">
             <div class="login-card">
                 <?php if (isset($error)): ?>
-                    <div class="error-message"><?php echo $error; ?></div>
+                    <div class="error-message"><?php echo htmlspecialchars($error); ?></div>
                 <?php endif; ?>
                
-                <form action="#" method="POST">
+                <form id="loginForm" action="#" method="POST">
+                    <input type="hidden" id="loginAction" name="login_action" value="login">
+                    <input type="hidden" id="loginLatitude" name="login_latitude">
+                    <input type="hidden" id="loginLongitude" name="login_longitude">
+                    <input type="hidden" id="loginAccuracy" name="login_accuracy">
+                    <div id="locationStatus" class="location-message"></div>
+                    <div class="scan-qr-wrapper-mobile">
+                        <a href="attendance/scanqr.php" class="scan-qr-btn">Scan QR for Attendance</a>
+                    </div>
                     <div class="form-group">
                         <label for="email">Email Address</label>
                         <input type="text" id="email" name="email" placeholder="Enter your email" required>
@@ -305,7 +476,65 @@ checkAuthRedirect();
                     <div class="divider"></div>
                 </form>
             </div>
+            <div class="scan-qr-desktop">
+                <a href="attendance/scanqr.php" class="create-btn" style="display: inline-block; text-decoration: none; background-color: #ff6b35;">Scan QR for Attendance</a>
+            </div>
         </div>
     </div>
+    <script>
+        const loginForm = document.getElementById('loginForm');
+        const loginButton = loginForm?.querySelector('.login-btn');
+        const locationStatus = document.getElementById('locationStatus');
+        const loginAction = document.getElementById('loginAction');
+        const latitudeInput = document.getElementById('loginLatitude');
+        const longitudeInput = document.getElementById('loginLongitude');
+        const accuracyInput = document.getElementById('loginAccuracy');
+        const needsCashierLocation = <?php echo $needsCashierLocation ? 'true' : 'false'; ?>;
+
+        function requestCashierLocation() {
+            if (!loginForm || !navigator.geolocation) {
+                if (locationStatus) {
+                    locationStatus.textContent = 'This browser cannot share location. Cashier login requires location access.';
+                }
+                return;
+            }
+
+            if (locationStatus) {
+                locationStatus.textContent = 'Checking your current branch location...';
+            }
+            if (loginButton) {
+                loginButton.disabled = true;
+                loginButton.textContent = 'Checking Location...';
+            }
+
+            navigator.geolocation.getCurrentPosition(
+                (position) => {
+                    loginAction.value = 'cashier_location_login';
+                    latitudeInput.value = String(position.coords.latitude);
+                    longitudeInput.value = String(position.coords.longitude);
+                    accuracyInput.value = String(position.coords.accuracy);
+                    loginForm.submit();
+                },
+                () => {
+                    if (locationStatus) {
+                        locationStatus.textContent = 'Location was not shared. Cashier accounts must allow location access.';
+                    }
+                    if (loginButton) {
+                        loginButton.disabled = false;
+                        loginButton.textContent = 'Log In';
+                    }
+                },
+                {
+                    enableHighAccuracy: true,
+                    timeout: 10000,
+                    maximumAge: 0
+                }
+            );
+        }
+
+        if (needsCashierLocation) {
+            requestCashierLocation();
+        }
+    </script>
 </body>
 </html>

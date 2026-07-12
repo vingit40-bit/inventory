@@ -8,10 +8,72 @@ if (!isset($_SESSION['logged_in']) || $_SESSION['logged_in'] !== true || $_SESSI
 }
 
 require_once '../config/connect.php';
+require_once '../config/auth.php';
 
 $message = $_SESSION['message'] ?? '';
 $error = $_SESSION['error'] ?? '';
 unset($_SESSION['message'], $_SESSION['error']);
+
+function tableExists($conn, $table) {
+    $result = $conn->query("SHOW TABLES LIKE '$table'");
+    return $result && $result->num_rows > 0;
+}
+
+function columnExists($conn, $table, $column) {
+    $stmt = $conn->prepare("SELECT COUNT(*) AS c FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?");
+    if (!$stmt) {
+        return false;
+    }
+
+    $stmt->bind_param('ss', $table, $column);
+    $stmt->execute();
+    $result = $stmt->get_result();
+    $count = $result ? (int) ($result->fetch_assoc()['c'] ?? 0) : 0;
+    $stmt->close();
+
+    return $count > 0;
+}
+
+function ensureDiscountsTable($conn) {
+    $sql = "CREATE TABLE IF NOT EXISTS discounts (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        discount_name VARCHAR(150) NOT NULL,
+        discount_type ENUM('percentage', 'fixed') NOT NULL DEFAULT 'percentage',
+        discount_value DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+        description TEXT DEFAULT NULL,
+        requires_id TINYINT(1) NOT NULL DEFAULT 0,
+        id_type_required VARCHAR(100) DEFAULT 'None',
+        is_active TINYINT(1) NOT NULL DEFAULT 1,
+        created_by INT DEFAULT NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
+
+    if (!$conn->query($sql)) {
+        return false;
+    }
+
+    $alterStatements = [
+        'requires_id' => "ALTER TABLE discounts ADD COLUMN requires_id TINYINT(1) NOT NULL DEFAULT 0 AFTER description",
+        'id_type_required' => "ALTER TABLE discounts ADD COLUMN id_type_required VARCHAR(100) DEFAULT 'None' AFTER requires_id",
+        'is_active' => "ALTER TABLE discounts ADD COLUMN is_active TINYINT(1) NOT NULL DEFAULT 1 AFTER id_type_required",
+        'created_by' => "ALTER TABLE discounts ADD COLUMN created_by INT DEFAULT NULL AFTER is_active",
+        'created_at' => "ALTER TABLE discounts ADD COLUMN created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP AFTER created_by",
+        'updated_at' => "ALTER TABLE discounts ADD COLUMN updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP AFTER created_at",
+    ];
+
+    foreach ($alterStatements as $column => $statement) {
+        if (!columnExists($conn, 'discounts', $column) && !$conn->query($statement)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+if (!ensureDiscountsTable($conn)) {
+    $error = 'Unable to prepare discounts table: ' . $conn->error;
+}
 
 // Pagination
 $itemsPerPage = isset($_POST['per_page']) ? (int)$_POST['per_page'] : (isset($_GET['per_page']) ? (int)$_GET['per_page'] : 10);
@@ -32,14 +94,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     if (!empty($discount_name) && $discount_value > 0) {
         $stmt = $conn->prepare("INSERT INTO discounts (discount_name, discount_type, discount_value, description, requires_id, id_type_required, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)");
         $created_by = $_SESSION['user_id'] ?? 0;
-        $stmt->bind_param("ssdsisi", $discount_name, $discount_type, $discount_value, $description, $requires_id, $id_type_required, $created_by);
-        
-        if ($stmt->execute()) {
-            $_SESSION['message'] = 'Discount created successfully!';
+        if ($stmt) {
+            $stmt->bind_param("ssdsisi", $discount_name, $discount_type, $discount_value, $description, $requires_id, $id_type_required, $created_by);
+
+            if ($stmt->execute()) {
+                $_SESSION['message'] = 'Discount created successfully!';
+            } else {
+                $_SESSION['error'] = 'Error creating discount: ' . $stmt->error;
+            }
+            $stmt->close();
         } else {
-            $_SESSION['error'] = 'Error creating discount: ' . $conn->error;
+            $_SESSION['error'] = 'Error preparing discount insert: ' . $conn->error;
         }
-        $stmt->close();
     } else {
         $_SESSION['error'] = 'Please fill in all required fields.';
     }
@@ -62,14 +128,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     
     if ($id > 0 && !empty($discount_name) && $discount_value > 0) {
         $stmt = $conn->prepare("UPDATE discounts SET discount_name = ?, discount_type = ?, discount_value = ?, description = ?, requires_id = ?, id_type_required = ?, is_active = ? WHERE id = ?");
-        $stmt->bind_param("ssdsisii", $discount_name, $discount_type, $discount_value, $description, $requires_id, $id_type_required, $is_active, $id);
-        
-        if ($stmt->execute()) {
-            $_SESSION['message'] = 'Discount updated successfully!';
+        if ($stmt) {
+            $stmt->bind_param("ssdsisii", $discount_name, $discount_type, $discount_value, $description, $requires_id, $id_type_required, $is_active, $id);
+
+            if ($stmt->execute()) {
+                $_SESSION['message'] = 'Discount updated successfully!';
+            } else {
+                $_SESSION['error'] = 'Error updating discount: ' . $stmt->error;
+            }
+            $stmt->close();
         } else {
-            $_SESSION['error'] = 'Error updating discount: ' . $conn->error;
+            $_SESSION['error'] = 'Error preparing discount update: ' . $conn->error;
         }
-        $stmt->close();
     } else {
         $_SESSION['error'] = 'Please fill in all required fields.';
     }
@@ -85,14 +155,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     
     if ($id > 0) {
         $stmt = $conn->prepare("DELETE FROM discounts WHERE id = ?");
-        $stmt->bind_param("i", $id);
-        
-        if ($stmt->execute()) {
-            $_SESSION['message'] = 'Discount deleted successfully!';
+        if ($stmt) {
+            $stmt->bind_param("i", $id);
+
+            if ($stmt->execute()) {
+                $_SESSION['message'] = 'Discount deleted successfully!';
+            } else {
+                $_SESSION['error'] = 'Error deleting discount: ' . $stmt->error;
+            }
+            $stmt->close();
         } else {
-            $_SESSION['error'] = 'Error deleting discount: ' . $conn->error;
+            $_SESSION['error'] = 'Error preparing discount delete: ' . $conn->error;
         }
-        $stmt->close();
     }
     $redirectPage = isset($_POST['page']) ? (int)$_POST['page'] : $currentPage;
     $redirectPerPage = isset($_POST['per_page']) ? (int)$_POST['per_page'] : $itemsPerPage;
@@ -184,18 +258,18 @@ $conn->close();
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path>
                         </svg>
                     </button>
-                    <h2 class="text-xl font-bold text-gray-800">Discount Management</h2>
+                    <h1 class="text-xl font-bold text-gray-800">Discounts</h1>
                 </div>
                 <div class="flex items-center space-x-2 lg:space-x-4 flex-shrink-0">
-                    <button class="p-2 rounded-lg hover:bg-gray-100 relative" title="Notifications">
-                        <svg class="w-6 h-6 text-gray-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"></path>
-                        </svg>
-                    </button>
                     <div class="relative">
                         <button onclick="toggleUserMenu()" class="flex items-center space-x-2 lg:space-x-3 p-2 rounded-lg hover:bg-gray-100 transition-colors">
-                            <div class="w-9 h-9 lg:w-10 lg:h-10 bg-primary rounded-full flex items-center justify-center text-white font-semibold text-sm lg:text-base flex-shrink-0">A</div>
-                            <span class="text-sm font-medium text-gray-700 hidden lg:block">Admin</span>
+                            <div class="w-9 h-9 lg:w-10 lg:h-10 bg-primary rounded-full flex items-center justify-center text-white font-semibold text-sm lg:text-base flex-shrink-0">
+                                <?php echo strtoupper(substr($_SESSION['user_name'] ?? ($_SESSION['user_first_name'] ?? 'U'), 0, 1)); ?>
+                            </div>
+                            <span class="text-sm font-medium text-gray-700 hidden lg:block"><?php echo $_SESSION['user_name'] ?? ($_SESSION['user_first_name'] ?? 'User'); ?></span>
+                            <svg class="w-4 h-4 text-gray-500 hidden lg:block" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path>
+                            </svg>
                         </button>
                         <div id="userMenu" class="hidden absolute right-0 mt-2 w-48 bg-white rounded-xl shadow-lg border border-gray-100 py-2 z-50">
                             <a href="../features/logout.php" class="flex items-center px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 transition-colors">
@@ -376,7 +450,7 @@ $conn->close();
 
     <!-- Create/Edit Discount Modal -->
     <div id="discountModal" class="fixed inset-0 bg-black/50 z-50 hidden flex items-center justify-center p-4">
-        <div class="bg-white rounded-2xl w-full max-w-md max-h-[90vh] overflow-y-auto shadow-xl">
+        <div class="bg-white rounded-2xl w-full max-w-2xl max-h-[95vh] overflow-y-auto shadow-xl">
             <div class="p-6">
                 <div class="flex items-center justify-between mb-4">
                     <h3 class="text-lg font-semibold text-gray-800 flex items-center" id="modalTitle">

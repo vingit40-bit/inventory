@@ -7,6 +7,7 @@ if (!isset($_SESSION['logged_in']) || $_SESSION['logged_in'] !== true || $_SESSI
 }
 
 require_once '../config/connect.php';
+require_once '../config/auth.php';
 
 $message = $_SESSION['message'] ?? '';
 $error = $_SESSION['error'] ?? '';
@@ -54,16 +55,14 @@ function getCreditStatusData($order) {
     ];
 }
 
-// Filters
+// Filters - Sanitize inputs
 $statusFilter = $_GET['status'] ?? 'all';
 $branchFilter = $_GET['branch'] ?? 'all';
-$searchTerm = $_GET['search'] ?? '';
-$dateFrom = $_GET['date_from'] ?? '';
-$dateTo = $_GET['date_to'] ?? '';
+$searchTerm = trim($_GET['search'] ?? '');
 
 // Pagination
-$itemsPerPage = isset($_GET['per_page']) ? (int)$_GET['per_page'] : 10;
-if ($itemsPerPage < 1 || $itemsPerPage > 100) $itemsPerPage = 10;
+$itemsPerPage = isset($_GET['per_page']) ? (int)$_GET['per_page'] : 25;
+if ($itemsPerPage < 1 || $itemsPerPage > 100) $itemsPerPage = 25;
 $currentPage = isset($_GET['page']) ? (int)$_GET['page'] : 1;
 if ($currentPage < 1) $currentPage = 1;
 $offset = ($currentPage - 1) * $itemsPerPage;
@@ -109,28 +108,23 @@ if (tableExists($conn, 'transactions')) {
         $params[] = $branchFilter;
         $types .= 'i';
     }
-    if (!empty($dateFrom)) {
-        $whereClause .= " AND DATE(t.created_at) >= ?";
-        $params[] = $dateFrom;
-        $types .= 's';
-    }
-    if (!empty($dateTo)) {
-        $whereClause .= " AND DATE(t.created_at) <= ?";
-        $params[] = $dateTo;
-        $types .= 's';
-    }
+    
     if (!empty($searchTerm)) {
-        $whereClause .= " AND (t.transaction_id LIKE ? OR t.customer_name LIKE ? OR t.order_notes LIKE ?)";
-        $p = "%$searchTerm%";
-        $params = array_merge($params, [$p, $p, $p]);
+        $whereClause .= " AND (t.transaction_id LIKE ? OR c.name LIKE ? OR t.order_notes LIKE ?)";
+        $searchParam = "%$searchTerm%";
+        $params[] = $searchParam;
+        $params[] = $searchParam;
+        $params[] = $searchParam;
         $types .= 'sss';
     }
 
-    // Get total count for pagination
-    $countSql = "SELECT COUNT(*) as total FROM transactions t $whereClause";
+    // Get total count for pagination (with customers join for search)
+    $countSql = "SELECT COUNT(*) as total FROM transactions t LEFT JOIN customers c ON t.customer_id = c.id $whereClause";
     $countStmt = $conn->prepare($countSql);
     if ($countStmt) {
-        if (!empty($params)) $countStmt->bind_param($types, ...$params);
+        if (!empty($params)) {
+            $countStmt->bind_param($types, ...$params);
+        }
         $countStmt->execute();
         $countResult = $countStmt->get_result();
         $totalFilteredOrders = $countResult->fetch_assoc()['total'];
@@ -138,26 +132,33 @@ if (tableExists($conn, 'transactions')) {
     }
 
     // Calculate total pages
-    $totalPages = ceil($totalFilteredOrders / $itemsPerPage);
+    $totalPages = $totalFilteredOrders > 0 ? ceil($totalFilteredOrders / $itemsPerPage) : 1;
     if ($currentPage > $totalPages && $totalPages > 0) {
         $currentPage = $totalPages;
         $offset = ($currentPage - 1) * $itemsPerPage;
     }
 
-    // Get paginated orders
+    // Get paginated orders with customer name join
     $sql = "SELECT t.*, b.branch_name, CONCAT_WS(' ', u.first_name, u.last_name) as created_by_name,
+            c.name as customer_name,
             (SELECT COUNT(*) FROM transaction_items ti WHERE ti.transaction_id = t.id) as item_count
             FROM transactions t
+            LEFT JOIN customers c ON t.customer_id = c.id
             LEFT JOIN branches b ON t.branch_id = b.id
             LEFT JOIN users u ON t.created_by = u.id
             $whereClause
             ORDER BY t.created_at DESC
             LIMIT ? OFFSET ?";
+    
     $stmt = $conn->prepare($sql);
     if ($stmt) {
+        // Merge pagination parameters
         $pagParams = array_merge($params, [$itemsPerPage, $offset]);
         $pagTypes = $types . 'ii';
-        if (!empty($pagParams)) $stmt->bind_param($pagTypes, ...$pagParams);
+        
+        if (!empty($pagParams)) {
+            $stmt->bind_param($pagTypes, ...$pagParams);
+        }
         $stmt->execute();
         $result = $stmt->get_result();
         while ($row = $result->fetch_assoc()) {
@@ -173,12 +174,22 @@ if (tableExists($conn, 'transactions')) {
     }
 }
 
-// Payment type distribution
-$paymentDist = ['cash' => 0, 'ewallet' => 0, 'split' => 0, 'credit' => 0];
+// Payment type distribution - include all payment types
+$paymentDist = ['cash' => 0, 'ewallet' => 0, 'split' => 0, 'credit' => 0, 'borrowed' => 0];
 $totalForDist = 0;
 if (tableExists($conn, 'transactions')) {
     $r = $conn->query("SELECT payment_type, COUNT(*) as c FROM transactions GROUP BY payment_type");
-    if ($r) while ($row = $r->fetch_assoc()) { $paymentDist[$row['payment_type']] = $row['c']; $totalForDist += $row['c']; }
+    if ($r) {
+        while ($row = $r->fetch_assoc()) {
+            $type = $row['payment_type'];
+            if (isset($paymentDist[$type])) {
+                $paymentDist[$type] = $row['c'];
+            } else {
+                $paymentDist[$type] = $row['c'];
+            }
+            $totalForDist += $row['c'];
+        }
+    }
 }
 
 // Recent activity
@@ -188,6 +199,19 @@ if (tableExists($conn, 'transactions')) {
                        FROM transactions t LEFT JOIN branches b ON t.branch_id = b.id
                        ORDER BY t.created_at DESC LIMIT 5");
     if ($r) while ($row = $r->fetch_assoc()) $recentActivity[] = $row;
+}
+
+// Helper function to build query string for pagination links
+function buildQueryString($params) {
+    $currentParams = $_GET;
+    foreach ($params as $key => $value) {
+        if ($value === '' || $value === null) {
+            unset($currentParams[$key]);
+        } else {
+            $currentParams[$key] = $value;
+        }
+    }
+    return '?' . http_build_query($currentParams);
 }
 
 // Handle AJAX request for order detail
@@ -204,7 +228,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     $items = [];
     
     if (tableExists($conn, 'transactions')) {
-        $stmt = $conn->prepare("SELECT t.*, b.branch_name FROM transactions t LEFT JOIN branches b ON t.branch_id = b.id WHERE t.id = ?");
+        $stmt = $conn->prepare("SELECT t.*, b.branch_name, c.name as customer_name 
+                                FROM transactions t 
+                                LEFT JOIN branches b ON t.branch_id = b.id 
+                                LEFT JOIN customers c ON t.customer_id = c.id 
+                                WHERE t.id = ?");
         $stmt->bind_param("i", $orderId);
         $stmt->execute();
         $result = $stmt->get_result();
@@ -315,31 +343,15 @@ $conn->close();
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path>
                         </svg>
                     </button>
-                    <div class="relative w-full max-w-xs lg:max-w-md hidden sm:block">
-                        <input type="text" placeholder="Search orders..." class="w-full pl-10 pr-4 py-2.5 bg-gray-100 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30 focus:bg-white transition-all">
-                        <svg class="w-5 h-5 absolute left-3 top-2.5 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path>
-                        </svg>
-                    </div>
-                    <button class="sm:hidden p-2 rounded-lg hover:bg-gray-100 flex-shrink-0">
-                        <svg class="w-6 h-6 text-gray-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path>
-                        </svg>
-                    </button>
+                    <h1 class="text-xl font-bold text-gray-800">Orders</h1>
                 </div>
                 <div class="flex items-center space-x-2 lg:space-x-4 flex-shrink-0">
-                    <button class="p-2 rounded-lg hover:bg-gray-100 relative" title="Notifications">
-                        <svg class="w-6 h-6 text-gray-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"></path>
-                        </svg>
-                        <span class="absolute top-1 right-1 w-2.5 h-2.5 bg-red-500 rounded-full border-2 border-white"></span>
-                    </button>
                     <div class="relative">
                         <button class="flex items-center space-x-2 lg:space-x-3 p-2 rounded-lg hover:bg-gray-100 transition-colors">
                             <div class="w-9 h-9 lg:w-10 lg:h-10 bg-primary rounded-full flex items-center justify-center text-white font-semibold text-sm lg:text-base flex-shrink-0">
-                                A
+                                <?php echo strtoupper(substr($_SESSION['user_name'] ?? ($_SESSION['user_first_name'] ?? 'U'), 0, 1)); ?>
                             </div>
-                            <span class="text-sm font-medium text-gray-700 hidden lg:block">Admin</span>
+                            <span class="text-sm font-medium text-gray-700 hidden lg:block"><?php echo $_SESSION['user_name'] ?? ($_SESSION['user_first_name'] ?? 'User'); ?></span>
                             <svg class="w-4 h-4 text-gray-500 hidden lg:block" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path>
                             </svg>
@@ -423,27 +435,21 @@ $conn->close();
                 <!-- Orders Table -->
                 <div class="bg-white rounded-2xl shadow-sm mb-6 fade-in">
                     <div class="p-6 border-b border-gray-200">
-                        <form method="GET" class="flex items-center justify-between flex-wrap gap-3">
+                        <form method="GET" id="filterForm" class="flex items-center justify-between flex-wrap gap-3">
                             <h3 class="text-lg font-semibold text-gray-800">Recent Orders</h3>
                             <div class="flex items-center space-x-2 flex-wrap gap-2">
-                                <input type="hidden" name="page" value="1">
-                                <input type="text" name="search" value="<?php echo htmlspecialchars($searchTerm); ?>" placeholder="Search orders..." class="px-3 py-2 bg-gray-100 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30 w-40">
-                                <input type="date" name="date_from" value="<?php echo $dateFrom; ?>" class="px-3 py-2 bg-gray-100 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30">
-                                <input type="date" name="date_to" value="<?php echo $dateTo; ?>" class="px-3 py-2 bg-gray-100 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30">
-                                <select name="branch" class="px-3 py-2 bg-gray-100 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30" onchange="this.form.submit()">
+                                <input type="hidden" name="page" id="pageInput" value="1">
+                                <input type="hidden" name="per_page" value="<?php echo $itemsPerPage; ?>">
+                                <input type="text" name="search" id="searchInput" value="<?php echo htmlspecialchars($searchTerm); ?>" placeholder="Search by Order ID, Customer, or Notes..." class="px-3 py-2 bg-gray-100 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30 w-64" autocomplete="off">
+                                <select name="branch" id="branchSelect" class="px-3 py-2 bg-gray-100 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30">
                                     <option value="all">All Branches</option>
                                     <?php foreach ($branches as $id => $name): ?>
                                     <option value="<?php echo $id; ?>" <?php echo $branchFilter == $id ? 'selected' : ''; ?>><?php echo htmlspecialchars($name); ?></option>
                                     <?php endforeach; ?>
                                 </select>
-                                <select name="per_page" class="px-3 py-2 bg-gray-100 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30" onchange="this.form.submit()">
-                                    <option value="10" <?php echo $itemsPerPage == 10 ? 'selected' : ''; ?>>10 per page</option>
-                                    <option value="25" <?php echo $itemsPerPage == 25 ? 'selected' : ''; ?>>25 per page</option>
-                                    <option value="50" <?php echo $itemsPerPage == 50 ? 'selected' : ''; ?>>50 per page</option>
-                                    <option value="100" <?php echo $itemsPerPage == 100 ? 'selected' : ''; ?>>100 per page</option>
-                                </select>
-                                <button type="submit" class="px-3 py-2 bg-primary text-white rounded-xl text-sm hover:bg-primaryHover">Filter</button>
-                                <a href="orders.php" class="px-3 py-2 bg-gray-200 text-gray-700 rounded-xl text-sm hover:bg-gray-300">Clear</a>
+                                <button type="button" id="clearFiltersBtn" class="px-3 py-2 bg-gray-200 hover:bg-gray-300 rounded-xl text-sm transition-colors">
+                                    Clear Filters
+                                </button>
                             </div>
                         </form>
                     </div>
@@ -480,17 +486,19 @@ $conn->close();
                                             'ewallet' => 'bg-purple-100 text-purple-700',
                                             'split' => 'bg-blue-100 text-blue-700',
                                             'credit' => 'bg-yellow-100 text-yellow-700',
+                                            'borrowed' => 'bg-orange-100 text-orange-700'
                                         ];
                                         $paymentLabels = [
                                             'cash' => 'Cash',
                                             'ewallet' => 'E-Wallet',
                                             'split' => 'Split',
                                             'credit' => 'Credit',
+                                            'borrowed' => 'Borrowed'
                                         ];
                                         $paymentBadge = $paymentColors[$paymentType] ?? 'bg-gray-100 text-gray-700';
                                         $paymentLabel = $paymentLabels[$paymentType] ?? ucfirst($paymentType);
                                         $customerName = $order['customer_name'] ?? 'Walk-in';
-                                        $initials = strtoupper(substr($customerName, 0, 1));
+                                        $initials = $customerName !== 'Walk-in' && !empty($customerName) ? strtoupper(substr($customerName, 0, 1)) : 'W';
                                         $itemCount = $order['item_count'] ?? 0;
                                         $branchName = $order['branch_name'] ?? 'No Branch';
                                         $createdAt = $order['created_at'] ?? '';
@@ -525,16 +533,16 @@ $conn->close();
                     </div>
 
                     <!-- Pagination -->
+                    <?php if ($totalPages > 1): ?>
                     <div class="p-6 border-t border-gray-100 flex flex-col sm:flex-row items-center justify-between gap-4">
                         <div class="text-sm text-gray-600">
-                            Showing <?php echo min($currentPage * $itemsPerPage, $totalFilteredOrders); ?> of <?php echo $totalFilteredOrders; ?> entries
+                            Showing <?php echo ($offset + 1) . ' - ' . min($offset + $itemsPerPage, $totalFilteredOrders); ?> of <?php echo $totalFilteredOrders; ?> entries
                         </div>
 
-                        <?php if ($totalPages > 1): ?>
                         <div class="flex items-center gap-1">
                             <!-- Previous Button -->
-                            <a href="?page=<?php echo max(1, $currentPage - 1); ?>&per_page=<?php echo $itemsPerPage; ?>&search=<?php echo htmlspecialchars($searchTerm); ?>&branch=<?php echo $branchFilter; ?>&date_from=<?php echo $dateFrom; ?>&date_to=<?php echo $dateTo; ?>" 
-                               class="w-8 h-8 flex items-center justify-center text-gray-500 hover:text-gray-700 transition-colors <?php echo $currentPage <= 1 ? 'opacity-30 pointer-events-none' : ''; ?>">
+                            <a href="<?php echo buildQueryString(['page' => max(1, $currentPage - 1)]); ?>" 
+                               class="w-8 h-8 flex items-center justify-center text-gray-500 hover:text-gray-700 transition-colors rounded <?php echo $currentPage <= 1 ? 'opacity-30 pointer-events-none' : 'hover:bg-gray-100'; ?>">
                                 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"></path>
                                 </svg>
@@ -546,7 +554,7 @@ $conn->close();
                             $endPage = min($totalPages, $currentPage + 2);
                             
                             if ($startPage > 1): ?>
-                                <a href="?page=1&per_page=<?php echo $itemsPerPage; ?>&search=<?php echo htmlspecialchars($searchTerm); ?>&branch=<?php echo $branchFilter; ?>&date_from=<?php echo $dateFrom; ?>&date_to=<?php echo $dateTo; ?>" class="w-8 h-8 flex items-center justify-center text-sm font-medium text-gray-600 hover:text-blue-600 transition-colors">1</a>
+                                <a href="<?php echo buildQueryString(['page' => 1]); ?>" class="w-8 h-8 flex items-center justify-center text-sm font-medium text-gray-600 hover:bg-gray-100 rounded transition-colors">1</a>
                                 <?php if ($startPage > 2): ?>
                                     <span class="w-8 h-8 flex items-center justify-center text-sm text-gray-400">...</span>
                                 <?php endif; ?>
@@ -556,7 +564,7 @@ $conn->close();
                                 <?php if ($i == $currentPage): ?>
                                     <span class="w-8 h-8 flex items-center justify-center text-sm font-medium text-white bg-blue-500 rounded"><?php echo $i; ?></span>
                                 <?php else: ?>
-                                    <a href="?page=<?php echo $i; ?>&per_page=<?php echo $itemsPerPage; ?>&search=<?php echo htmlspecialchars($searchTerm); ?>&branch=<?php echo $branchFilter; ?>&date_from=<?php echo $dateFrom; ?>&date_to=<?php echo $dateTo; ?>" class="w-8 h-8 flex items-center justify-center text-sm font-medium text-gray-600 hover:text-blue-600 transition-colors"><?php echo $i; ?></a>
+                                    <a href="<?php echo buildQueryString(['page' => $i]); ?>" class="w-8 h-8 flex items-center justify-center text-sm font-medium text-gray-600 hover:bg-gray-100 rounded transition-colors"><?php echo $i; ?></a>
                                 <?php endif; ?>
                             <?php endfor; ?>
 
@@ -564,19 +572,19 @@ $conn->close();
                                 <?php if ($endPage < $totalPages - 1): ?>
                                     <span class="w-8 h-8 flex items-center justify-center text-sm text-gray-400">...</span>
                                 <?php endif; ?>
-                                <a href="?page=<?php echo $totalPages; ?>&per_page=<?php echo $itemsPerPage; ?>&search=<?php echo htmlspecialchars($searchTerm); ?>&branch=<?php echo $branchFilter; ?>&date_from=<?php echo $dateFrom; ?>&date_to=<?php echo $dateTo; ?>" class="w-8 h-8 flex items-center justify-center text-sm font-medium text-gray-600 hover:text-blue-600 transition-colors"><?php echo $totalPages; ?></a>
+                                <a href="<?php echo buildQueryString(['page' => $totalPages]); ?>" class="w-8 h-8 flex items-center justify-center text-sm font-medium text-gray-600 hover:bg-gray-100 rounded transition-colors"><?php echo $totalPages; ?></a>
                             <?php endif; ?>
 
                             <!-- Next Button -->
-                            <a href="?page=<?php echo min($totalPages, $currentPage + 1); ?>&per_page=<?php echo $itemsPerPage; ?>&search=<?php echo htmlspecialchars($searchTerm); ?>&branch=<?php echo $branchFilter; ?>&date_from=<?php echo $dateFrom; ?>&date_to=<?php echo $dateTo; ?>" 
-                               class="w-8 h-8 flex items-center justify-center text-gray-500 hover:text-gray-700 transition-colors <?php echo $currentPage >= $totalPages ? 'opacity-30 pointer-events-none' : ''; ?>">
+                            <a href="<?php echo buildQueryString(['page' => min($totalPages, $currentPage + 1)]); ?>" 
+                               class="w-8 h-8 flex items-center justify-center text-gray-500 hover:text-gray-700 transition-colors rounded <?php echo $currentPage >= $totalPages ? 'opacity-30 pointer-events-none' : 'hover:bg-gray-100'; ?>">
                                 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path>
                                 </svg>
                             </a>
                         </div>
-                        <?php endif; ?>
                     </div>
+                    <?php endif; ?>
                 </div>
 
                 <!-- Order Statistics & Recent Activity -->
@@ -586,18 +594,31 @@ $conn->close();
                         <h3 class="text-lg font-semibold text-gray-800 mb-4">Payment Type Distribution</h3>
                         <div class="space-y-4">
                             <?php
-                            $distColors = ['cash' => 'bg-green-500', 'ewallet' => 'bg-purple-500', 'split' => 'bg-blue-500', 'credit' => 'bg-yellow-500'];
-                            $distLabels = ['cash' => 'Cash', 'ewallet' => 'E-Wallet', 'split' => 'Split Payment', 'credit' => 'Credit'];
+                            $distColors = [
+                                'cash' => 'bg-green-500', 
+                                'ewallet' => 'bg-purple-500', 
+                                'split' => 'bg-blue-500', 
+                                'credit' => 'bg-yellow-500',
+                                'borrowed' => 'bg-orange-500'
+                            ];
+                            $distLabels = [
+                                'cash' => 'Cash', 
+                                'ewallet' => 'E-Wallet', 
+                                'split' => 'Split Payment', 
+                                'credit' => 'Credit',
+                                'borrowed' => 'Borrowed'
+                            ];
                             foreach ($paymentDist as $type => $count):
                                 $pct = $totalForDist > 0 ? ($count / $totalForDist * 100) : 0;
+                                $label = $distLabels[$type] ?? ucfirst($type);
                             ?>
                             <div>
                                 <div class="flex items-center justify-between mb-2">
-                                    <span class="text-sm font-medium text-gray-700"><?php echo $distLabels[$type]; ?></span>
+                                    <span class="text-sm font-medium text-gray-700"><?php echo $label; ?></span>
                                     <span class="text-sm font-semibold text-gray-800"><?php echo number_format($count); ?> (<?php echo number_format($pct, 1); ?>%)</span>
                                 </div>
                                 <div class="w-full bg-gray-200 rounded-full h-2">
-                                    <div class="<?php echo $distColors[$type]; ?> h-2 rounded-full" style="width: <?php echo $pct; ?>%"></div>
+                                    <div class="<?php echo $distColors[$type] ?? 'bg-gray-500'; ?> h-2 rounded-full" style="width: <?php echo $pct; ?>%"></div>
                                 </div>
                             </div>
                             <?php endforeach; ?>
@@ -612,7 +633,15 @@ $conn->close();
                             <p class="text-sm text-gray-500 text-center py-4">No recent activity</p>
                             <?php else: ?>
                                 <?php foreach ($recentActivity as $activity):
-                                    $actIcon = $activity['payment_type'] === 'cash' ? 'bg-green-100 text-green-600' : 'bg-blue-100 text-primary';
+                                    $paymentType = $activity['payment_type'] ?? 'cash';
+                                    $paymentColors = [
+                                        'cash' => 'bg-green-100 text-green-600',
+                                        'ewallet' => 'bg-purple-100 text-purple-600',
+                                        'split' => 'bg-blue-100 text-blue-600',
+                                        'credit' => 'bg-yellow-100 text-yellow-600',
+                                        'borrowed' => 'bg-orange-100 text-orange-600'
+                                    ];
+                                    $actIcon = $paymentColors[$paymentType] ?? 'bg-blue-100 text-primary';
                                     $actBranch = $activity['branch_name'] ?? 'No Branch';
                                     $timeAgo = '';
                                     $created = strtotime($activity['created_at']);
@@ -688,6 +717,50 @@ $conn->close();
         Swal.fire({ icon: 'error', title: '<?php echo htmlspecialchars($error); ?>', toast: true, position: 'top-end', showConfirmButton: false, timer: 3000, timerProgressBar: true });
         <?php endif; ?>
 
+        // Search and Filter Functionality
+        const filterForm = document.getElementById('filterForm');
+        const searchInput = document.getElementById('searchInput');
+        const branchSelect = document.getElementById('branchSelect');
+        const pageInput = document.getElementById('pageInput');
+        const clearFiltersBtn = document.getElementById('clearFiltersBtn');
+        
+        let searchTimeout;
+        
+        function submitFilters(resetPage = true) {
+            if (resetPage && pageInput) {
+                pageInput.value = '1';
+            }
+            if (filterForm) {
+                filterForm.submit();
+            }
+        }
+        
+        // Search with debounce
+        if (searchInput) {
+            searchInput.addEventListener('input', function() {
+                clearTimeout(searchTimeout);
+                searchTimeout = setTimeout(() => {
+                    submitFilters(true);
+                }, 500);
+            });
+        }
+        
+        // Branch change
+        if (branchSelect) {
+            branchSelect.addEventListener('change', function() {
+                submitFilters(true);
+            });
+        }
+        
+        // Clear filters
+        if (clearFiltersBtn) {
+            clearFiltersBtn.addEventListener('click', function() {
+                if (searchInput) searchInput.value = '';
+                if (branchSelect) branchSelect.value = 'all';
+                submitFilters(true);
+            });
+        }
+
         // Order Detail Modal
         function viewOrderDetail(orderId) {
             const modal = document.getElementById('orderDetailModal');
@@ -700,21 +773,32 @@ $conn->close();
             formData.append('action', 'get_order_detail');
             formData.append('order_id', orderId);
 
-            fetch('orders.php', { method: 'POST', body: formData })
+            fetch(window.location.href, { method: 'POST', body: formData })
                 .then(r => r.json())
                 .then(data => {
                     if (data.success) {
                         const d = data.data;
-                        const paymentLabels = { cash: 'Cash', ewallet: 'E-Wallet', split: 'Split', credit: 'Credit' };
-                        const paymentColors = { cash: 'bg-green-100 text-green-700', ewallet: 'bg-purple-100 text-purple-700', split: 'bg-blue-100 text-blue-700', credit: 'bg-yellow-100 text-yellow-700' };
-                        const creditStatusColors = { unpaid: 'bg-red-100 text-red-700', partial: 'bg-amber-100 text-amber-700', settled: 'bg-emerald-100 text-emerald-700', 'n/a': 'bg-slate-100 text-slate-600' };
+                        const paymentLabels = { cash: 'Cash', ewallet: 'E-Wallet', split: 'Split', credit: 'Credit', borrowed: 'Borrowed' };
+                        const paymentColors = { 
+                            cash: 'bg-green-100 text-green-700', 
+                            ewallet: 'bg-purple-100 text-purple-700', 
+                            split: 'bg-blue-100 text-blue-700', 
+                            credit: 'bg-yellow-100 text-yellow-700',
+                            borrowed: 'bg-orange-100 text-orange-700'
+                        };
+                        const creditStatusColors = { 
+                            unpaid: 'bg-red-100 text-red-700', 
+                            partial: 'bg-amber-100 text-amber-700', 
+                            settled: 'bg-emerald-100 text-emerald-700', 
+                            'n/a': 'bg-slate-100 text-slate-600' 
+                        };
                         const pt = d.payment_type || 'cash';
                         let itemsHtml = '';
                         if (d.items && d.items.length > 0) {
                             itemsHtml = `<div class="mt-3"><p class="text-sm font-medium text-gray-700 mb-2">Items:</p><div class="space-y-2">`;
                             d.items.forEach(item => {
                                 itemsHtml += `<div class="flex justify-between text-sm bg-gray-50 p-2 rounded-lg">
-                                    <span>${item.name || 'Product #' + item.product_id}</span>
+                                    <span>${escapeHtml(item.name || 'Product #' + item.product_id)}</span>
                                     <span class="text-gray-600">x${item.quantity} • ₱${parseFloat(item.subtotal).toFixed(2)}</span>
                                 </div>`;
                             });
@@ -722,11 +806,11 @@ $conn->close();
                         }
                         content.innerHTML = `
                             <div class="space-y-3">
-                                <div class="flex justify-between"><span class="text-sm text-gray-500">Order ID</span><span class="text-sm font-semibold text-primary">${d.transaction_id}</span></div>
-                                <div class="flex justify-between"><span class="text-sm text-gray-500">Customer</span><span class="text-sm font-medium">${d.customer_name || 'Walk-in'}</span></div>
-                                <div class="flex justify-between"><span class="text-sm text-gray-500">Branch</span><span class="text-sm">${d.branch_name || 'No Branch'}</span></div>
+                                <div class="flex justify-between"><span class="text-sm text-gray-500">Order ID</span><span class="text-sm font-semibold text-primary">${escapeHtml(d.transaction_id)}</span></div>
+                                <div class="flex justify-between"><span class="text-sm text-gray-500">Customer</span><span class="text-sm font-medium">${escapeHtml(d.customer_name || 'Walk-in')}</span></div>
+                                <div class="flex justify-between"><span class="text-sm text-gray-500">Branch</span><span class="text-sm">${escapeHtml(d.branch_name || 'No Branch')}</span></div>
                                 <div class="flex justify-between"><span class="text-sm text-gray-500">Payment</span><span class="px-2 py-1 text-xs font-medium ${paymentColors[pt] || 'bg-gray-100 text-gray-700'} rounded-full">${paymentLabels[pt] || pt}</span></div>
-                                <div class="flex justify-between"><span class="text-sm text-gray-500">Credit Status</span><span class="px-2 py-1 text-xs font-medium ${creditStatusColors[d.credit_status || 'n/a'] || 'bg-slate-100 text-slate-600'} rounded-full">${d.credit_status_label || 'Not Applicable'}</span></div>
+                                ${pt === 'credit' ? `<div class="flex justify-between"><span class="text-sm text-gray-500">Credit Status</span><span class="px-2 py-1 text-xs font-medium ${creditStatusColors[d.credit_status || 'n/a'] || 'bg-slate-100 text-slate-600'} rounded-full">${d.credit_status_label || 'Not Applicable'}</span></div>` : ''}
                                 ${pt === 'credit' ? `<div class="flex justify-between"><span class="text-sm text-gray-500">Amount Paid</span><span class="text-sm text-blue-600 font-medium">₱${parseFloat(d.credit_downpayment || 0).toFixed(2)}</span></div>` : ''}
                                 ${pt === 'credit' ? `<div class="flex justify-between"><span class="text-sm text-gray-500">Remaining Balance</span><span class="text-sm text-amber-600 font-semibold">₱${parseFloat(d.credit_remaining_balance || 0).toFixed(2)}</span></div>` : ''}
                                 <div class="flex justify-between"><span class="text-sm text-gray-500">Date</span><span class="text-sm">${d.created_at ? new Date(d.created_at).toLocaleString() : ''}</span></div>
@@ -734,8 +818,8 @@ $conn->close();
                                 <div class="flex justify-between"><span class="text-sm text-gray-500">Subtotal</span><span class="text-sm">₱${parseFloat(d.subtotal || 0).toFixed(2)}</span></div>
                                 <div class="flex justify-between"><span class="text-sm text-gray-500">Discount</span><span class="text-sm text-red-500">-₱${parseFloat(d.discount_amount || 0).toFixed(2)}</span></div>
                                 <div class="flex justify-between"><span class="text-sm font-semibold text-gray-700">Total</span><span class="text-sm font-bold text-gray-800">₱${parseFloat(d.total_amount || 0).toFixed(2)}</span></div>
-                                ${d.order_notes ? `<div><span class="text-sm text-gray-500">Notes:</span><p class="text-sm text-gray-700 mt-1">${d.order_notes}</p></div>` : ''}
-                                ${d.credit_notes ? `<div><span class="text-sm text-gray-500">Credit Notes:</span><p class="text-sm text-gray-700 mt-1">${d.credit_notes}</p></div>` : ''}
+                                ${d.order_notes ? `<div><span class="text-sm text-gray-500">Notes:</span><p class="text-sm text-gray-700 mt-1">${escapeHtml(d.order_notes)}</p></div>` : ''}
+                                ${d.credit_notes ? `<div><span class="text-sm text-gray-500">Credit Notes:</span><p class="text-sm text-gray-700 mt-1">${escapeHtml(d.credit_notes)}</p></div>` : ''}
                                 ${itemsHtml}
                             </div>`;
                     } else {
@@ -746,9 +830,20 @@ $conn->close();
                     content.innerHTML = '<p class="text-red-500 text-sm text-center py-4">Error loading order details</p>';
                 });
         }
+        
+        function escapeHtml(str) {
+            if (!str) return '';
+            return String(str).replace(/[&<>]/g, function(m) {
+                if (m === '&') return '&amp;';
+                if (m === '<') return '&lt;';
+                if (m === '>') return '&gt;';
+                return m;
+            });
+        }
 
         function closeOrderModal() {
-            document.getElementById('orderDetailModal').classList.add('hidden');
+            const modal = document.getElementById('orderDetailModal');
+            if (modal) modal.classList.add('hidden');
         }
 
         // Close modal on outside click or Escape

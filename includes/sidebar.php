@@ -1,5 +1,20 @@
 <!-- Sidebar -->
 <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
+<style>
+    #sidebar nav::-webkit-scrollbar {
+        width: 6px;
+    }
+    #sidebar nav::-webkit-scrollbar-track {
+        background: transparent;
+    }
+    #sidebar nav::-webkit-scrollbar-thumb {
+        background: rgba(156, 163, 175, 0.3);
+        border-radius: 3px;
+    }
+    #sidebar nav::-webkit-scrollbar-thumb:hover {
+        background: rgba(156, 163, 175, 0.5);
+    }
+</style>
 <aside id="sidebar" class="fixed lg:static inset-y-0 left-0 w-64 bg-white shadow-lg flex-shrink-0 flex flex-col transition-all duration-300 z-50 lg:z-20 -translate-x-full lg:translate-x-0">
     <div class="p-5 border-b border-gray-200">
         <div class="flex items-center space-x-3">
@@ -10,7 +25,7 @@
             </div>
         </div>
     </div>
-    <nav class="p-4">
+    <nav class="p-4 flex-1 overflow-y-auto">
         <ul class="space-y-2">
             <li>
                 <a href="admindb.php" class="sidebar-link <?php echo basename($_SERVER['PHP_SELF']) == 'admindb.php' ? 'active' : ''; ?> flex items-center px-4 py-3 rounded-xl text-sm font-medium transition-all duration-200">
@@ -62,12 +77,12 @@
                     Discounts
                 </a>
             </li>
-            <li>
-                <a href="expenses.php" class="sidebar-link <?php echo basename($_SERVER['PHP_SELF']) == 'expenses.php' ? 'active' : ''; ?> flex items-center px-4 py-3 rounded-xl text-sm font-medium text-gray-600 transition-all duration-200">
+                  <li>
+                <a href="branch_expenses.php" class="sidebar-link <?php echo basename($_SERVER['PHP_SELF']) == 'branch_expenses.php' ? 'active' : ''; ?> flex items-center px-4 py-3 rounded-xl text-sm font-medium text-gray-600 transition-all duration-200">
                     <svg class="w-5 h-5 mr-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path>
                     </svg>
-                    Expenses
+                    Branch Expenses
                 </a>
                 </li>
                 <li>
@@ -86,7 +101,23 @@
                     Employee
                 </a>
             </li>
-
+            
+            <li>
+                <a href="attendance.php" class="sidebar-link <?php echo basename($_SERVER['PHP_SELF']) == 'attendance.php' ? 'active' : ''; ?> flex items-center px-4 py-3 rounded-xl text-sm font-medium text-gray-600 transition-all duration-200">
+                    <svg class="w-5 h-5 mr-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"></path>
+                    </svg>
+                    Attendance
+                </a>
+            </li>
+            <li>
+                <a href="payroll.php" class="sidebar-link <?php echo basename($_SERVER['PHP_SELF']) == 'payroll.php' ? 'active' : ''; ?> flex items-center px-4 py-3 rounded-xl text-sm font-medium text-gray-600 transition-all duration-200">
+                    <svg class="w-5 h-5 mr-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 9V7a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2m2 4h10a2 2 0 002-2v-6a2 2 0 00-2-2H9a2 2 0 00-2 2v6a2 2 0 002 2zm7-5a2 2 0 11-4 0 2 2 0 014 0z"></path>
+                    </svg>
+                    Payroll
+                </a>
+            </li>
             <li>
                 <a href="settings.php" class="sidebar-link <?php echo basename($_SERVER['PHP_SELF']) == 'settings.php' ? 'active' : ''; ?> flex items-center px-4 py-3 rounded-xl text-sm font-medium text-gray-600 transition-all duration-200">
                     <svg class="w-5 h-5 mr-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">

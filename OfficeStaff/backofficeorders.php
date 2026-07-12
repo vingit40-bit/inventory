@@ -9,6 +9,10 @@ if (!isset($_SESSION['logged_in']) || $_SESSION['logged_in'] !== true || $_SESSI
 
 require_once '../config/connect.php';
 
+// Get branch information for office staff
+$branchId = (int) ($_SESSION['user_branch_id'] ?? 0);
+$branchName = trim((string) ($_SESSION['user_branch_name'] ?? ''));
+
 $message = $_SESSION['message'] ?? '';
 $error = $_SESSION['error'] ?? '';
 unset($_SESSION['message'], $_SESSION['error']);
@@ -56,7 +60,6 @@ function getCreditStatusData($order) {
 }
 
 // Filters
-$statusFilter = $_GET['status'] ?? 'all';
 $branchFilter = $_GET['branch'] ?? 'all';
 $searchTerm = $_GET['search'] ?? '';
 $dateFrom = $_GET['date_from'] ?? '';
@@ -85,11 +88,9 @@ if (tableExists($conn, 'transactions')) {
     $r = $conn->query("SELECT COUNT(*) as c FROM transactions WHERE DATE(created_at) = CURDATE()");
     if ($r) $completedToday = $r->fetch_assoc()['c'];
     
-    // Returns (assuming returns table exists or using a status field)
-    if (tableExists($conn, 'returns')) {
-        $r = $conn->query("SELECT COUNT(*) as c FROM returns WHERE status = 'pending'");
-        if ($r) $returnOrders = $r->fetch_assoc()['c'];
-    }
+    // Credit/Utang orders (pending payments)
+    $r = $conn->query("SELECT COUNT(*) as c FROM transactions WHERE payment_type = 'credit'");
+    if ($r) $returnOrders = $r->fetch_assoc()['c'];
 }
 
 // Branches for filter
@@ -108,6 +109,9 @@ if (tableExists($conn, 'transactions')) {
     $params = [];
     $types = '';
 
+    // Note: Removed automatic branch restriction to allow office staff to see all orders
+    // Branch filtering is now only applied when manually selected via the branch filter dropdown
+
     if ($branchFilter !== 'all' && !empty($branchFilter)) {
         $whereClause .= " AND t.branch_id = ?";
         $params[] = $branchFilter;
@@ -124,14 +128,16 @@ if (tableExists($conn, 'transactions')) {
         $types .= 's';
     }
     if (!empty($searchTerm)) {
-        $whereClause .= " AND (t.transaction_id LIKE ? OR t.customer_name LIKE ? OR t.order_notes LIKE ?)";
+        $whereClause .= " AND (t.transaction_id LIKE ? OR c.name LIKE ? OR t.order_notes LIKE ?)";
         $p = "%$searchTerm%";
         $params = array_merge($params, [$p, $p, $p]);
         $types .= 'sss';
     }
 
     // Get total count for pagination
-    $countSql = "SELECT COUNT(*) as total FROM transactions t $whereClause";
+    $countSql = "SELECT COUNT(*) as total FROM transactions t 
+                 LEFT JOIN customers c ON t.customer_id = c.id
+                 $whereClause";
     $countStmt = $conn->prepare($countSql);
     if ($countStmt) {
         if (!empty($params)) $countStmt->bind_param($types, ...$params);
@@ -149,11 +155,18 @@ if (tableExists($conn, 'transactions')) {
     }
 
     // Get paginated orders
-    $sql = "SELECT t.*, b.branch_name, CONCAT_WS(' ', u.first_name, u.last_name) as created_by_name,
+    $sql = "SELECT t.*, 
+            b.branch_name, 
+            CONCAT_WS(' ', u.first_name, u.last_name) as created_by_name,
+            c.name as display_customer_name,
+            c.phone as display_customer_phone,
+            c.address as display_customer_address,
+            c.id as customer_id,
             (SELECT COUNT(*) FROM transaction_items ti WHERE ti.transaction_id = t.id) as item_count
             FROM transactions t
             LEFT JOIN branches b ON t.branch_id = b.id
             LEFT JOIN users u ON t.created_by = u.id
+            LEFT JOIN customers c ON t.customer_id = c.id
             $whereClause
             ORDER BY t.created_at DESC
             LIMIT ? OFFSET ?";
@@ -164,16 +177,22 @@ if (tableExists($conn, 'transactions')) {
         if (!empty($pagParams)) $stmt->bind_param($pagTypes, ...$pagParams);
         $stmt->execute();
         $result = $stmt->get_result();
-        while ($row = $result->fetch_assoc()) {
-            $creditData = getCreditStatusData($row);
-            $row['credit_downpayment'] = $creditData['downpayment'];
-            $row['credit_remaining_balance'] = $creditData['remaining_balance'];
-            $row['credit_status'] = $creditData['status'];
-            $row['credit_status_label'] = $creditData['label'];
-            $row['credit_notes'] = $creditData['notes'];
-            $orders[] = $row;
+        if ($result) {
+            while ($row = $result->fetch_assoc()) {
+                $creditData = getCreditStatusData($row);
+                $row['credit_downpayment'] = $creditData['downpayment'];
+                $row['credit_remaining_balance'] = $creditData['remaining_balance'];
+                $row['credit_status'] = $creditData['status'];
+                $row['credit_status_label'] = $creditData['label'];
+                $row['credit_notes'] = $creditData['notes'];
+                $orders[] = $row;
+            }
+        } else {
+            error_log("Error fetching orders result: " . $conn->error);
         }
         $stmt->close();
+    } else {
+        error_log("Error preparing orders query: " . $conn->error);
     }
 }
 
@@ -191,8 +210,8 @@ if (tableExists($conn, 'transactions')) {
 // Recent activity
 $recentActivity = [];
 if (tableExists($conn, 'transactions')) {
-    $r = $conn->query("SELECT t.transaction_id, t.payment_type, t.total_amount, t.created_at, b.branch_name, t.customer_name
-                       FROM transactions t LEFT JOIN branches b ON t.branch_id = b.id
+    $r = $conn->query("SELECT t.transaction_id, t.payment_type, t.total_amount, t.created_at, b.branch_name, c.name as customer_name
+                       FROM transactions t LEFT JOIN branches b ON t.branch_id = b.id LEFT JOIN customers c ON t.customer_id = c.id
                        ORDER BY t.created_at DESC LIMIT 5");
     if ($r) while ($row = $r->fetch_assoc()) $recentActivity[] = $row;
 }
@@ -244,6 +263,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         $order['credit_status_label'] = $creditData['label'];
         $order['credit_notes'] = $creditData['notes'];
         $order['items'] = $items;
+        
+        // Parse payment_details JSON
+        $order['payment_details'] = parsePaymentDetails($order['payment_details'] ?? '');
+        
         echo json_encode(['success' => true, 'data' => $order]);
     } else {
         echo json_encode(['success' => false, 'message' => 'Order not found']);
@@ -326,23 +349,13 @@ $conn->close();
         <div class="flex-1 flex flex-col overflow-hidden">
             <!-- Top Navbar -->
             <header class="bg-white shadow-sm px-4 lg:px-6 py-3 lg:py-4 flex items-center justify-between gap-4">
-                <div class="flex items-center flex-1 min-w-0">
-                    <button id="sidebarToggle" class="lg:hidden p-2 rounded-lg hover:bg-gray-100 mr-3 flex-shrink-0">
+                <div class="flex items-center flex-1 min-w-0 gap-3">
+                    <button id="sidebarToggle" class="lg:hidden p-2 rounded-lg hover:bg-gray-100 flex-shrink-0" type="button">
                         <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path>
                         </svg>
                     </button>
-                    <div class="relative w-full max-w-xs lg:max-w-md hidden sm:block">
-                        <input type="text" placeholder="Search orders..." class="w-full pl-10 pr-4 py-2.5 bg-gray-100 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30 focus:bg-white transition-all">
-                        <svg class="w-5 h-5 absolute left-3 top-2.5 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path>
-                        </svg>
-                    </div>
-                    <button class="sm:hidden p-2 rounded-lg hover:bg-gray-100 flex-shrink-0">
-                        <svg class="w-6 h-6 text-gray-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path>
-                        </svg>
-                    </button>
+                    <h1 class="text-xl font-bold text-gray-800">Orders</h1>
                 </div>
                 <div class="flex items-center space-x-2 lg:space-x-4 flex-shrink-0">
                     <button class="p-2 rounded-lg hover:bg-gray-100 relative" title="Notifications">
@@ -369,28 +382,28 @@ $conn->close();
             <main class="flex-1 overflow-y-auto p-6 bg-gray-50">
                 <!-- Page Title -->
                 <div class="mb-6">
-                    <h2 class="text-2xl font-bold text-gray-800">Back-Office Orders</h2>
-                    <p class="text-gray-500 text-sm">Manage and process customer orders from various channels.</p>
+                    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                        <div>
+                            <h2 class="text-2xl font-bold text-gray-800">Back-Office Orders</h2>
+                            <p class="text-gray-500 text-sm">Manage and process customer orders from various channels.</p>
+                        </div>
+                        <form method="GET" class="relative w-48 flex-shrink-0">
+                            <select name="branch" onchange="this.form.submit()" class="w-full pl-3 pr-8 py-2 bg-white border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary transition-all appearance-none cursor-pointer">
+                                <option value="all" <?php echo $branchFilter === 'all' ? 'selected' : ''; ?>>All Branches</option>
+                                <?php foreach ($branches as $id => $name): ?>
+                                    <option value="<?php echo $id; ?>" <?php echo $branchFilter == $id ? 'selected' : ''; ?>><?php echo htmlspecialchars($name); ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                            <svg class="w-4 h-4 absolute right-3 top-1/2 transform -translate-y-1/2 text-gray-400 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path>
+                            </svg>
+                        </form>
+                    </div>
                 </div>
 
                 <!-- KPI Cards -->
                 <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
                     <div class="kpi-card bg-white rounded-2xl p-5 shadow-sm transition-all duration-300 fade-in">
-                        <div class="flex items-center justify-between">
-                            <div>
-                                <p class="text-xs text-gray-500 font-medium">Pending Orders</p>
-                                <p class="text-2xl font-bold text-gray-800 mt-1"><?php echo number_format($pendingOrders); ?></p>
-                                <p class="text-xs text-gray-500 mt-1">Awaiting processing</p>
-                            </div>
-                            <div class="w-12 h-12 bg-yellow-100 rounded-xl flex items-center justify-center">
-                                <svg class="w-6 h-6 text-yellow-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"></path>
-                                </svg>
-                            </div>
-                        </div>
-                    </div>
-
-                    <div class="kpi-card bg-white rounded-2xl p-5 shadow-sm transition-all duration-300 fade-in fade-in-delay-1">
                         <div class="flex items-center justify-between">
                             <div>
                                 <p class="text-xs text-gray-500 font-medium">Processing</p>
@@ -420,16 +433,16 @@ $conn->close();
                         </div>
                     </div>
 
-                    <div class="kpi-card bg-white rounded-2xl p-5 shadow-sm transition-all duration-300 fade-in fade-in-delay-3">
+                    <div class="kpi-card bg-white rounded-2xl p-5 shadow-sm transition-all duration-300 fade-in fade-in-delay-2">
                         <div class="flex items-center justify-between">
                             <div>
-                                <p class="text-xs text-gray-500 font-medium">Returns</p>
+                                <p class="text-xs text-gray-500 font-medium">Credit/Utang</p>
                                 <p class="text-2xl font-bold text-gray-800 mt-1"><?php echo number_format($returnOrders); ?></p>
-                                <p class="text-xs text-red-500 mt-1">Needs attention</p>
+                                <p class="text-xs text-red-500 mt-1">Pending payments</p>
                             </div>
                             <div class="w-12 h-12 bg-red-100 rounded-xl flex items-center justify-center">
                                 <svg class="w-6 h-6 text-red-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16 15v-1a4 4 0 00-4-4H8m0 0l3 3m-3-3l3-3m9 14V5a2 2 0 00-2-2H6a2 2 0 00-2 2v16l4-2 4 2 4-2 4 2z"></path>
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 9V7a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2m2 4h10a2 2 0 002-2v-6a2 2 0 00-2-2H9a2 2 0 00-2 2v6a2 2 0 002 2zm7-5a2 2 0 11-4 0 2 2 0 014 0z"></path>
                                 </svg>
                             </div>
                         </div>
@@ -443,23 +456,12 @@ $conn->close();
                             <h3 class="text-lg font-semibold text-gray-800">Recent Orders</h3>
                             <div class="flex items-center space-x-2 flex-wrap gap-2">
                                 <input type="hidden" name="page" value="1">
-                                <input type="text" name="search" value="<?php echo htmlspecialchars($searchTerm); ?>" placeholder="Search orders..." class="px-3 py-2 bg-gray-100 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30 w-40">
-                                <input type="date" name="date_from" value="<?php echo $dateFrom; ?>" class="px-3 py-2 bg-gray-100 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30">
-                                <input type="date" name="date_to" value="<?php echo $dateTo; ?>" class="px-3 py-2 bg-gray-100 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30">
-                                <select name="branch" class="px-3 py-2 bg-gray-100 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30" onchange="this.form.submit()">
-                                    <option value="all">All Branches</option>
-                                    <?php foreach ($branches as $id => $name): ?>
-                                    <option value="<?php echo $id; ?>" <?php echo $branchFilter == $id ? 'selected' : ''; ?>><?php echo htmlspecialchars($name); ?></option>
-                                    <?php endforeach; ?>
-                                </select>
-                                <select name="per_page" class="px-3 py-2 bg-gray-100 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30" onchange="this.form.submit()">
-                                    <option value="10" <?php echo $itemsPerPage == 10 ? 'selected' : ''; ?>>10 per page</option>
-                                    <option value="25" <?php echo $itemsPerPage == 25 ? 'selected' : ''; ?>>25 per page</option>
-                                    <option value="50" <?php echo $itemsPerPage == 50 ? 'selected' : ''; ?>>50 per page</option>
-                                    <option value="100" <?php echo $itemsPerPage == 100 ? 'selected' : ''; ?>>100 per page</option>
-                                </select>
-                                <button type="submit" class="px-3 py-2 bg-primary text-white rounded-xl text-sm hover:bg-primaryHover">Filter</button>
-                                <a href="backofficeorders.php" class="px-3 py-2 bg-gray-200 text-gray-700 rounded-xl text-sm hover:bg-gray-300">Clear</a>
+                                <input type="text" name="search" value="<?php echo htmlspecialchars($searchTerm); ?>" placeholder="Search orders..." class="px-3 py-2 bg-gray-100 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/30 w-64">
+                                <input type="hidden" name="branch" value="<?php echo htmlspecialchars($branchFilter); ?>">
+                                <button type="submit" class="px-3 py-2 bg-primary text-white rounded-xl text-sm hover:bg-primaryHover">Search</button>
+                                <?php if ($searchTerm): ?>
+                                    <a href="backofficeorders.php?branch=<?php echo urlencode($branchFilter); ?>" class="px-3 py-2 bg-gray-200 text-gray-700 rounded-xl text-sm hover:bg-gray-300">Clear</a>
+                                <?php endif; ?>
                             </div>
                         </form>
                     </div>
@@ -473,14 +475,13 @@ $conn->close();
                                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Order Details</th>
                                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Branch</th>
                                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Date</th>
-                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Status</th>
                                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Actions</th>
                                 </tr>
                             </thead>
                             <tbody class="divide-y divide-gray-200">
                                 <?php if (empty($orders)): ?>
                                 <tr>
-                                    <td colspan="8" class="px-6 py-8 text-center text-gray-500">
+                                    <td colspan="7" class="px-6 py-8 text-center text-gray-500">
                                         <svg class="w-12 h-12 mx-auto mb-3 text-gray-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-3 7h3m-3 4h3m-6-4h.01M9 16h.01"></path>
                                         </svg>
@@ -490,26 +491,16 @@ $conn->close();
                                 <?php else: ?>
                                     <?php foreach ($orders as $order): ?>
                                     <?php
-                                        $customerName = $order['customer_name'] ?? 'Walk-in';
-                                        $customerPhone = $order['customer_phone'] ?? 'N/A';
+                                        $customerName = $order['display_customer_name'] ?? 'Walk-in';
+                                        $customerPhone = $order['display_customer_phone'] ?? 'N/A';
+                                        $customerAddress = $order['display_customer_address'] ?? 'N/A';
+                                        $customerId = $order['customer_id'] ?? null;
                                         $itemCount = $order['item_count'] ?? 0;
                                         $branchName = $order['branch_name'] ?? 'No Branch';
                                         $createdAt = $order['created_at'] ?? '';
                                         
-                                        // Determine status based on age
-                                        $hoursAgo = (time() - strtotime($createdAt)) / 3600;
-                                        if ($hoursAgo < 1) { 
-                                            $status = 'Pending'; 
-                                            $statusClass = 'bg-yellow-100 text-yellow-700'; 
-                                        }
-                                        elseif ($hoursAgo < 24) { 
-                                            $status = 'Processing'; 
-                                            $statusClass = 'bg-blue-100 text-blue-700'; 
-                                        }
-                                        else { 
-                                            $status = 'Completed'; 
-                                            $statusClass = 'bg-green-100 text-green-700'; 
-                                        }
+                                        // Determine if walk-in
+                                        $isWalkIn = ($customerId === null || empty($customerName) || $customerName === 'Walk-in');
                                     ?>
                                     <tr class="hover:bg-gray-50 transition-colors">
                                         <td class="px-6 py-4 whitespace-nowrap">
@@ -520,16 +511,25 @@ $conn->close();
                                                 <div class="w-8 h-8 bg-primary rounded-full flex items-center justify-center text-white font-semibold text-xs mr-2">
                                                     <?php echo strtoupper(substr($customerName, 0, 1)); ?>
                                                 </div>
-                                                <span class="text-sm text-gray-700"><?php echo htmlspecialchars($customerName); ?></span>
+                                                <div>
+                                                    <span class="text-sm text-gray-700"><?php echo htmlspecialchars($customerName); ?></span>
+                                                    <?php if ($isWalkIn): ?>
+                                                        <span class="ml-2 px-2 py-0.5 text-xs font-medium bg-gray-200 text-gray-600 rounded-full">Walk-in</span>
+                                                    <?php endif; ?>
+                                                </div>
                                             </div>
                                         </td>
-                                        <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-600"><?php echo htmlspecialchars($customerPhone); ?></td>
+                                        <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-600">
+                                            <div>
+                                                <div><?php echo htmlspecialchars($customerPhone); ?></div>
+                                                <?php if ($customerAddress && $customerAddress !== 'N/A'): ?>
+                                                    <div class="text-xs text-gray-400"><?php echo htmlspecialchars($customerAddress); ?></div>
+                                                <?php endif; ?>
+                                            </div>
+                                        </td>
                                         <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-600"><?php echo $itemCount; ?> item<?php echo $itemCount != 1 ? 's' : ''; ?></td>
                                         <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-600"><?php echo htmlspecialchars($branchName); ?></td>
                                         <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-600"><?php echo date('M d, H:i', strtotime($createdAt)); ?></td>
-                                        <td class="px-6 py-4 whitespace-nowrap">
-                                            <span class="px-2 py-1 text-xs font-medium <?php echo $statusClass; ?> rounded-full"><?php echo $status; ?></span>
-                                        </td>
                                         <td class="px-6 py-4 whitespace-nowrap text-sm">
                                             <button onclick="viewOrderDetail(<?php echo $order['id']; ?>)" class="text-primary hover:text-primaryHover font-medium">View</button>
                                         </td>
@@ -636,7 +636,16 @@ $conn->close();
                             <p class="text-sm text-gray-500 text-center py-4">No recent activity</p>
                             <?php else: ?>
                                 <?php foreach ($recentActivity as $activity):
-                                    $actIcon = $activity['payment_type'] === 'cash' ? 'bg-green-100 text-green-600' : 'bg-blue-100 text-primary';
+                                    $pt = $activity['payment_type'] ?? 'cash';
+                                    if ($pt === 'cash') {
+                                        $actIcon = 'bg-green-100 text-green-600';
+                                    } elseif ($pt === 'borrowed') {
+                                        $actIcon = 'bg-orange-100 text-orange-600';
+                                    } elseif ($pt === 'paid' || $pt === 'partial') {
+                                        $actIcon = 'bg-green-100 text-green-600';
+                                    } else {
+                                        $actIcon = 'bg-blue-100 text-primary';
+                                    }
                                     $actBranch = $activity['branch_name'] ?? 'No Branch';
                                     $actCustomer = $activity['customer_name'] ?? 'Walk-in';
                                     $timeAgo = '';
@@ -730,8 +739,8 @@ $conn->close();
                 .then(data => {
                     if (data.success) {
                         const d = data.data;
-                        const paymentLabels = { cash: 'Cash', ewallet: 'E-Wallet', split: 'Split', credit: 'Credit' };
-                        const paymentColors = { cash: 'bg-green-100 text-green-700', ewallet: 'bg-purple-100 text-purple-700', split: 'bg-blue-100 text-blue-700', credit: 'bg-yellow-100 text-yellow-700' };
+                        const paymentLabels = { cash: 'Cash', ewallet: 'E-Wallet', split: 'Split', credit: 'Credit', borrowed: 'Borrowed', paid: 'Paid', partial: 'Partial' };
+                        const paymentColors = { cash: 'bg-green-100 text-green-700', ewallet: 'bg-purple-100 text-purple-700', split: 'bg-blue-100 text-blue-700', credit: 'bg-yellow-100 text-yellow-700', borrowed: 'bg-orange-100 text-orange-700', paid: 'bg-green-100 text-green-700', partial: 'bg-blue-100 text-blue-700' };
                         const creditStatusColors = { unpaid: 'bg-red-100 text-red-700', partial: 'bg-amber-100 text-amber-700', settled: 'bg-emerald-100 text-emerald-700', 'n/a': 'bg-slate-100 text-slate-600' };
                         const pt = d.payment_type || 'cash';
                         let itemsHtml = '';
@@ -755,6 +764,8 @@ $conn->close();
                                 <div class="flex justify-between"><span class="text-sm text-gray-500">Credit Status</span><span class="px-2 py-1 text-xs font-medium ${creditStatusColors[d.credit_status || 'n/a'] || 'bg-slate-100 text-slate-600'} rounded-full">${d.credit_status_label || 'Not Applicable'}</span></div>
                                 ${pt === 'credit' ? `<div class="flex justify-between"><span class="text-sm text-gray-500">Amount Paid</span><span class="text-sm text-blue-600 font-medium">₱${parseFloat(d.credit_downpayment || 0).toFixed(2)}</span></div>` : ''}
                                 ${pt === 'credit' ? `<div class="flex justify-between"><span class="text-sm text-gray-500">Remaining Balance</span><span class="text-sm text-amber-600 font-semibold">₱${parseFloat(d.credit_remaining_balance || 0).toFixed(2)}</span></div>` : ''}
+                                ${(pt === 'borrowed' || pt === 'paid' || pt === 'partial') && d.payment_details ? `<div class="flex justify-between"><span class="text-sm text-gray-500">Payment Amount</span><span class="text-sm text-green-600 font-medium">₱${parseFloat(d.payment_details.payment_amount || 0).toFixed(2)}</span></div>` : ''}
+                                ${(pt === 'borrowed' || pt === 'paid' || pt === 'partial') && d.payment_details ? `<div class="flex justify-between"><span class="text-sm text-gray-500">Payment Method</span><span class="text-sm">${d.payment_details.payment_method || 'N/A'}</span></div>` : ''}
                                 <div class="flex justify-between"><span class="text-sm text-gray-500">Date</span><span class="text-sm">${d.created_at ? new Date(d.created_at).toLocaleString() : ''}</span></div>
                                 <hr>
                                 <div class="flex justify-between"><span class="text-sm text-gray-500">Subtotal</span><span class="text-sm">₱${parseFloat(d.subtotal || 0).toFixed(2)}</span></div>
@@ -762,6 +773,7 @@ $conn->close();
                                 <div class="flex justify-between"><span class="text-sm font-semibold text-gray-700">Total</span><span class="text-sm font-bold text-gray-800">₱${parseFloat(d.total_amount || 0).toFixed(2)}</span></div>
                                 ${d.order_notes ? `<div><span class="text-sm text-gray-500">Notes:</span><p class="text-sm text-gray-700 mt-1">${d.order_notes}</p></div>` : ''}
                                 ${d.credit_notes ? `<div><span class="text-sm text-gray-500">Credit Notes:</span><p class="text-sm text-gray-700 mt-1">${d.credit_notes}</p></div>` : ''}
+                                ${(pt === 'borrowed' || pt === 'paid' || pt === 'partial') && d.payment_details && d.payment_details.payment_notes ? `<div><span class="text-sm text-gray-500">Payment Notes:</span><p class="text-sm text-gray-700 mt-1">${d.payment_details.payment_notes}</p></div>` : ''}
                                 ${itemsHtml}
                             </div>`;
                     } else {

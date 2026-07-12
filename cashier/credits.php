@@ -28,6 +28,16 @@ function tableExists($conn, $table)
     return $result && $result->num_rows > 0;
 }
 
+function ensureTransactionsUpdatedAtColumn($conn)
+{
+    $result = $conn->query("SHOW COLUMNS FROM transactions LIKE 'updated_at'");
+    if ($result && $result->num_rows > 0) {
+        return true;
+    }
+
+    return $conn->query("ALTER TABLE transactions ADD COLUMN updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP AFTER created_at") === true;
+}
+
 function parsePaymentDetails($raw)
 {
     $details = json_decode((string) $raw, true);
@@ -41,7 +51,7 @@ function getCreditSummaryRow($row)
     $downpayment = isset($details['downpayment']) ? (float) $details['downpayment'] : 0.0;
     $remaining = isset($details['remaining_balance']) ? (float) $details['remaining_balance'] : max(0, $totalAmount - $downpayment);
     $creditCustomer = trim((string) ($details['customer_name'] ?? ''));
-    $displayCustomer = trim((string) ($row['customer_name'] ?? ''));
+    $displayCustomer = trim((string) ($row['linked_customer_name'] ?? ''));
 
     if ($creditCustomer !== '') {
         $displayCustomer = $creditCustomer;
@@ -59,7 +69,9 @@ function getCreditSummaryRow($row)
         'id' => (int) ($row['id'] ?? 0),
         'transaction_id' => (string) ($row['transaction_id'] ?? ''),
         'customer_name' => $displayCustomer,
-        'original_customer_name' => (string) ($row['customer_name'] ?? ''),
+        'original_customer_name' => (string) ($row['linked_customer_name'] ?? ''),
+        'customer_phone' => trim((string) ($row['linked_customer_phone'] ?? '')),
+        'delivery_address' => trim((string) ($row['linked_customer_address'] ?? '')),
         'total_amount' => $totalAmount,
         'downpayment' => $downpayment,
         'remaining_balance' => $remaining,
@@ -72,84 +84,98 @@ function getCreditSummaryRow($row)
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'record_credit_payment') {
-    if (!tableExists($conn, 'transactions')) {
-        respondJson(false, 'Transactions table was not found.');
-    }
+    try {
+        if (!tableExists($conn, 'transactions')) {
+            respondJson(false, 'Transactions table was not found.');
+        }
 
-    $transactionDbId = (int) ($_POST['transaction_db_id'] ?? 0);
-    $paymentAmount = (float) ($_POST['payment_amount'] ?? 0);
-    $paymentNote = trim((string) ($_POST['payment_note'] ?? ''));
+        if (!ensureTransactionsUpdatedAtColumn($conn)) {
+            respondJson(false, 'Unable to prepare credit payment tracking column.');
+        }
 
-    if ($branchId <= 0) {
-        respondJson(false, 'This cashier account has no assigned branch.');
-    }
-    if ($transactionDbId <= 0 || $paymentAmount <= 0) {
-        respondJson(false, 'Enter a valid payment amount.');
-    }
+        $transactionDbId = (int) ($_POST['transaction_db_id'] ?? 0);
+        $paymentAmount = (float) ($_POST['payment_amount'] ?? 0);
+        $paymentNote = trim((string) ($_POST['payment_note'] ?? ''));
 
-    $stmt = $conn->prepare("
-        SELECT t.*, b.branch_name
-        FROM transactions t
-        LEFT JOIN branches b ON b.id = t.branch_id
-        WHERE t.id = ? AND t.payment_type = 'credit' AND t.branch_id = ?
-        LIMIT 1
-    ");
-    if (!$stmt) {
-        respondJson(false, 'Unable to prepare credit transaction lookup.');
-    }
+        if ($branchId <= 0) {
+            respondJson(false, 'This cashier account has no assigned branch.');
+        }
+        if ($transactionDbId <= 0 || $paymentAmount <= 0) {
+            respondJson(false, 'Enter a valid payment amount.');
+        }
 
-    $stmt->bind_param('ii', $transactionDbId, $branchId);
-    $stmt->execute();
-    $transaction = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
+        $stmt = $conn->prepare("
+            SELECT
+                t.*,
+                b.branch_name,
+                c.name AS linked_customer_name,
+                c.phone AS linked_customer_phone,
+                c.address AS linked_customer_address
+            FROM transactions t
+            LEFT JOIN branches b ON b.id = t.branch_id
+            LEFT JOIN customers c ON c.id = t.customer_id
+            WHERE t.id = ? AND t.payment_type = 'credit' AND t.branch_id = ?
+            LIMIT 1
+        ");
+        if (!$stmt) {
+            respondJson(false, 'Unable to prepare credit transaction lookup.');
+        }
 
-    if (!$transaction) {
-        respondJson(false, 'Credit transaction not found for this branch.');
-    }
+        $stmt->bind_param('ii', $transactionDbId, $branchId);
+        $stmt->execute();
+        $transaction = $stmt->get_result()->fetch_assoc();
+        $stmt->close();
 
-    $details = parsePaymentDetails($transaction['payment_details'] ?? '');
-    $currentDownpayment = isset($details['downpayment']) ? (float) $details['downpayment'] : 0.0;
-    $currentRemaining = isset($details['remaining_balance']) ? (float) $details['remaining_balance'] : max(0, (float) $transaction['total_amount'] - $currentDownpayment);
+        if (!$transaction) {
+            respondJson(false, 'Credit transaction not found for this branch.');
+        }
 
-    if ($currentRemaining <= 0.009) {
-        respondJson(false, 'This credit transaction is already fully paid.');
-    }
-    if ($paymentAmount - $currentRemaining > 0.009) {
-        respondJson(false, 'Payment amount cannot exceed the remaining balance.');
-    }
+        $details = parsePaymentDetails($transaction['payment_details'] ?? '');
+        $currentDownpayment = isset($details['downpayment']) ? (float) $details['downpayment'] : 0.0;
+        $currentRemaining = isset($details['remaining_balance']) ? (float) $details['remaining_balance'] : max(0, (float) $transaction['total_amount'] - $currentDownpayment);
 
-    $details['downpayment'] = round($currentDownpayment + $paymentAmount, 2);
-    $details['remaining_balance'] = round(max(0, $currentRemaining - $paymentAmount), 2);
+        if ($currentRemaining <= 0.009) {
+            respondJson(false, 'This credit transaction is already fully paid.');
+        }
+        if ($paymentAmount - $currentRemaining > 0.009) {
+            respondJson(false, 'Payment amount cannot exceed the remaining balance.');
+        }
 
-    $existingNotes = trim((string) ($details['notes'] ?? ''));
-    $noteParts = [];
-    if ($existingNotes !== '') {
-        $noteParts[] = $existingNotes;
-    }
-    $receiptNote = 'Payment ' . number_format($paymentAmount, 2) . ' on ' . date('Y-m-d H:i');
-    if ($paymentNote !== '') {
-        $receiptNote .= ' - ' . $paymentNote;
-    }
-    $noteParts[] = $receiptNote;
-    $details['notes'] = implode(' | ', $noteParts);
+        $details['downpayment'] = round($currentDownpayment + $paymentAmount, 2);
+        $details['remaining_balance'] = round(max(0, $currentRemaining - $paymentAmount), 2);
 
-    $updatedJson = json_encode($details);
-    $updateStmt = $conn->prepare("UPDATE transactions SET payment_details = ?, updated_at = NOW() WHERE id = ? LIMIT 1");
-    if (!$updateStmt) {
-        respondJson(false, 'Unable to prepare credit update.');
-    }
+        $existingNotes = trim((string) ($details['notes'] ?? ''));
+        $noteParts = [];
+        if ($existingNotes !== '') {
+            $noteParts[] = $existingNotes;
+        }
+        $receiptNote = 'Payment ' . number_format($paymentAmount, 2) . ' on ' . date('Y-m-d H:i');
+        if ($paymentNote !== '') {
+            $receiptNote .= ' - ' . $paymentNote;
+        }
+        $noteParts[] = $receiptNote;
+        $details['notes'] = implode(' | ', $noteParts);
 
-    $updateStmt->bind_param('si', $updatedJson, $transactionDbId);
-    if (!$updateStmt->execute()) {
+        $updatedJson = json_encode($details);
+        $updateStmt = $conn->prepare("UPDATE transactions SET payment_details = ?, updated_at = NOW() WHERE id = ? LIMIT 1");
+        if (!$updateStmt) {
+            respondJson(false, 'Unable to prepare credit update.');
+        }
+
+        $updateStmt->bind_param('si', $updatedJson, $transactionDbId);
+        if (!$updateStmt->execute()) {
+            $updateStmt->close();
+            respondJson(false, 'Unable to update the credit record.');
+        }
         $updateStmt->close();
-        respondJson(false, 'Unable to update the credit record.');
-    }
-    $updateStmt->close();
 
-    respondJson(true, 'Credit payment recorded successfully.', [
-        'remaining_balance' => $details['remaining_balance'],
-        'downpayment' => $details['downpayment'],
-    ]);
+        respondJson(true, 'Credit payment recorded successfully.', [
+            'remaining_balance' => $details['remaining_balance'],
+            'downpayment' => $details['downpayment'],
+        ]);
+    } catch (Throwable $exception) {
+        respondJson(false, 'Error recording credit payment: ' . $exception->getMessage());
+    }
 }
 
 $credits = [];
@@ -166,9 +192,15 @@ if ($branchId <= 0) {
     $errors[] = 'Transactions table was not found.';
 } else {
     $stmt = $conn->prepare("
-        SELECT t.*, b.branch_name
+        SELECT
+            t.*,
+            b.branch_name,
+            c.name AS linked_customer_name,
+            c.phone AS linked_customer_phone,
+            c.address AS linked_customer_address
         FROM transactions t
         LEFT JOIN branches b ON b.id = t.branch_id
+        LEFT JOIN customers c ON c.id = t.customer_id
         WHERE t.payment_type = 'credit' AND t.branch_id = ?
         ORDER BY t.created_at DESC
     ");
@@ -290,11 +322,13 @@ if ($branchId <= 0) {
                 </div>
 
                 <div class="overflow-x-auto">
-                    <table class="w-full min-w-[900px]">
+                    <table class="w-full min-w-[1100px]">
                         <thead class="bg-slate-50 border-b border-slate-200">
                             <tr>
                                 <th class="text-left px-6 py-4 text-xs font-semibold text-gray-600 uppercase">Transaction</th>
                                 <th class="text-left px-6 py-4 text-xs font-semibold text-gray-600 uppercase">Customer</th>
+                                <th class="text-left px-6 py-4 text-xs font-semibold text-gray-600 uppercase">Phone</th>
+                                <th class="text-left px-6 py-4 text-xs font-semibold text-gray-600 uppercase">Address</th>
                                 <th class="text-left px-6 py-4 text-xs font-semibold text-gray-600 uppercase">Original Amount</th>
                                 <th class="text-left px-6 py-4 text-xs font-semibold text-gray-600 uppercase">Paid</th>
                                 <th class="text-left px-6 py-4 text-xs font-semibold text-gray-600 uppercase">Remaining</th>
@@ -306,7 +340,7 @@ if ($branchId <= 0) {
                         <tbody class="divide-y divide-slate-100">
                             <?php if (empty($credits)): ?>
                                 <tr>
-                                    <td colspan="8" class="px-6 py-12 text-center text-sm text-gray-500">No credit transactions found for this branch yet.</td>
+                                    <td colspan="10" class="px-6 py-12 text-center text-sm text-gray-500">No credit transactions found for this branch yet.</td>
                                 </tr>
                             <?php else: ?>
                                 <?php foreach ($credits as $credit): ?>
@@ -330,6 +364,12 @@ if ($branchId <= 0) {
                                         <td class="px-6 py-4">
                                             <p class="text-sm font-medium text-gray-800"><?php echo htmlspecialchars($credit['customer_name']); ?></p>
                                             <p class="text-xs text-gray-500"><?php echo $credit['notes'] !== '' ? htmlspecialchars($credit['notes']) : 'No notes'; ?></p>
+                                        </td>
+                                        <td class="px-6 py-4 text-sm text-gray-600"><?php echo htmlspecialchars($credit['customer_phone'] !== '' ? $credit['customer_phone'] : 'No phone'); ?></td>
+                                        <td class="px-6 py-4 text-sm text-gray-600 max-w-xs">
+                                            <span class="block truncate" title="<?php echo htmlspecialchars($credit['delivery_address'] !== '' ? $credit['delivery_address'] : 'No address'); ?>">
+                                                <?php echo htmlspecialchars($credit['delivery_address'] !== '' ? $credit['delivery_address'] : 'No address'); ?>
+                                            </span>
                                         </td>
                                         <td class="px-6 py-4 text-sm font-semibold text-gray-800">PHP <?php echo number_format($credit['total_amount'], 2); ?></td>
                                         <td class="px-6 py-4 text-sm text-blue-600 font-semibold">PHP <?php echo number_format($credit['downpayment'], 2); ?></td>
@@ -445,7 +485,21 @@ if ($branchId <= 0) {
                     body: formData,
                 });
 
-                const data = await response.json();
+                const responseText = await response.text();
+                let data;
+                try {
+                    data = JSON.parse(responseText);
+                } catch (error) {
+                    console.error('Credit payment response:', responseText);
+                    Swal.fire({
+                        icon: 'error',
+                        title: 'Server Error',
+                        text: 'The server did not return a valid response. Please check the PHP error log.',
+                        confirmButtonColor: '#2563eb'
+                    });
+                    return;
+                }
+
                 if (!data.success) {
                     Swal.fire({ icon: 'error', title: 'Unable to Save', text: data.message, confirmButtonColor: '#2563eb' });
                     return;
